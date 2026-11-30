@@ -191,6 +191,8 @@ def parse_log(path):
                         ct = CONTRACT_RE.match(text.strip())
                         if ct:
                             raw(ct.group(1))
+                        elif TRANSFER_RE.match(text.strip()):
+                            raw("aUEC transfer offered")
                         elif INJURY_RE.match(text):
                             raw("Injury")
                         elif text.startswith("Objective Complete"):
@@ -285,11 +287,50 @@ def cluster_times(times, gap_seconds):
 # --------------------------------------------------------------- analysis --
 
 CONTRACT_RE = re.compile(r"^(Contract (?:Accepted|Complete|Failed|Withdrawn|Abandoned|Shared))\s*:\s*(.*)$", re.S)
+TRANSFER_RE = re.compile(r"^([\w-]+) wants to send you ([\d,]+) UEC")
 INJURY_RE = re.compile(r"^(Minor|Moderate|Severe) Injury Detected - (.*?) - Tier (\d)")
 
 
-def analyse(sessions, me):
+def parse_wipe_dates(text):
+    """'2026-10-01, 2026-11-20' -> [datetime, ...] oldest first; raises ValueError naming a bad date."""
+    out = []
+    for part in re.split(r"[,;\s]+", (text or "").strip()):
+        if part:
+            try:
+                out.append(datetime.strptime(part, "%Y-%m-%d"))
+            except ValueError:
+                raise ValueError(f"'{part}' isn't a date like 2026-10-01")
+    return sorted(set(out))
+
+
+def wipe_resets(cfg):
+    """The wipe dates in use: none while the toggle is off or the dates can't be read."""
+    if not cfg.get("wipe_enabled"):
+        return []
+    try:
+        return [(d, f"Wipe {i + 1}") for i, d in enumerate(parse_wipe_dates(cfg.get("wipe_dates")))]
+    except ValueError:
+        return []
+
+
+MONEY_KEYS = ("transfers", "cargo_sold", "shop_spent", "cargo_bought")
+
+
+def money_row(m):
+    net = m["transfers"] + m["cargo_sold"] - m["shop_spent"] - m["cargo_bought"]
+    return [round(m[k]) for k in MONEY_KEYS] + [round(net)]
+
+
+def analyse(sessions, me, resets=None):
     me_l = me.lower()
+    if resets is None:
+        resets = wipe_resets(load_config())
+    money_events = []  # (time, kind, aUEC, session)
+    # With a wipe date ticked, every stat starts at the latest wipe, except Players Met and the
+    # aUEC tab (which compares wipes), which keep all time.
+    since = resets[-1][0] if resets else None
+    in_wipe = lambda ts: since is None or (ts is not None and ts >= since)
+    stat_sessions = [s for s in sessions if in_wipe(s["start"])]
     my_ids = set()
     for s in sessions:
         my_ids.update(s["geids"])
@@ -311,7 +352,7 @@ def analyse(sessions, me):
     items_bought = Counter()
     per_day = defaultdict(Counter)
 
-    for s in sorted(sessions, key=lambda x: x["start"] or datetime.min):
+    for s in sorted(stat_sessions, key=lambda x: x["start"] or datetime.min):
         sc = Counter()
 
         # --- deaths (current versions): ActorState Dead + corpse creation
@@ -411,7 +452,10 @@ def analyse(sessions, me):
                     if ts:
                         per_day[ts.date()]["contracts"] += 1
                 continue
-            if INJURY_RE.match(text):
+            tm = TRANSFER_RE.match(text.strip())
+            if tm:
+                money_events.append((ts, "transfers", float(tm.group(2).replace(",", "")), s))
+            elif INJURY_RE.match(text):
                 sc["injuries"] += 1
             elif text.startswith("Objective Complete"):
                 sc["objectives"] += 1
@@ -431,12 +475,14 @@ def analyse(sessions, me):
                               round(price), b["status"], s["file"]])
             if b["status"] == "Success":
                 sc["spent_shops"] += price
+                money_events.append((b["ts"], "shop_spent", price, s))
                 items_bought[clean(b["item"])] += int(float(b["qty"]))
         for c in s["commodities"]:
             price = float(c["price"])
             commodity_rows.append([c["ts"], c["kind"], c["shop"].replace("SCShop_", ""), round(c["qty"], 2),
                                    c["unit"], round(price), s["file"]])
             sc["commodity_bought" if c["kind"] == "Buy" else "commodity_sold"] += price
+            money_events.append((c["ts"], "cargo_bought" if c["kind"] == "Buy" else "cargo_sold", price, s))
 
         hours = (s["end"] - s["start"]).total_seconds() / 3600 if s["start"] and s["end"] else 0
         if main_ship:
@@ -451,6 +497,57 @@ def analyse(sessions, me):
             sc["ships_destroyed"], sc["contracts_accepted"], sc["contracts_complete"], sc["contracts_failed"],
             sc["qt_jumps"], round(sc["spent_shops"]), round(sc["commodity_sold"]), s["file"]])
 
+    # --- aUEC per wipe
+    all_money = list(money_events)
+    for s in sessions:  # the aUEC tab compares every wipe, so it also needs sessions before the wipe
+        if in_wipe(s["start"]):
+            continue
+        for b in s["shop"]:
+            if b["status"] == "Success":
+                all_money.append((b["ts"], "shop_spent", float(b["price"]), s))
+        for c in s["commodities"]:
+            all_money.append((c["ts"], "cargo_bought" if c["kind"] == "Buy" else "cargo_sold", float(c["price"]), s))
+        for ts, text in s["notifications"]:
+            tm = TRANSFER_RE.match(text.strip())
+            if tm:
+                all_money.append((ts, "transfers", float(tm.group(2).replace(",", "")), s))
+    money_events = all_money
+
+    def group(key_of):
+        g = {}
+        for s in sessions:
+            k = key_of(s["start"], s)
+            e = g.setdefault(k, {"sessions": 0, "first": s["start"], "last": s["end"], **dict.fromkeys(MONEY_KEYS, 0.0)})
+            e["sessions"] += 1
+            if s["start"] and (e["first"] is None or s["start"] < e["first"]):
+                e["first"] = s["start"]
+            if s["end"] and (e["last"] is None or s["end"] > e["last"]):
+                e["last"] = s["end"]
+        for ts, kind, amount, s in money_events:
+            g[key_of(ts or s["start"], s)][kind] += amount
+        return g
+
+    def period_of(ts, s=None):
+        idx = -1
+        for i, (d, _) in enumerate(resets):
+            if ts and ts >= d:
+                idx = i
+        return idx
+
+    def period_name(i):
+        if i < 0:
+            return f"Before {resets[0][0]:%Y-%m-%d}" if resets else "All time"
+        d, label = resets[i]
+        return f"{label + ' · ' if label else ''}since {d:%Y-%m-%d}"
+
+    by_period = group(lambda ts, s: period_of(ts))
+    period_rows = [[period_name(i), e["sessions"], e["first"], e["last"], *money_row(e)]
+                   for i, e in sorted(by_period.items())]
+    current = by_period.get(len(resets) - 1 if resets else -1)
+    T["auec_net_current"] = money_row(current)[-1] if current else 0
+    T["auec_transfers"] = sum(a for _, k, a, _ in money_events if k == "transfers")
+    auec_since = resets[-1][0] if resets else None
+
     met = {}
     for s in sessions:
         for ts, name, how in s.get("players", []):
@@ -464,6 +561,11 @@ def analyse(sessions, me):
                            for n, p in met.items()), key=lambda r: (-r[1], r[0].lower()))
 
     return dict(
+        since=since,
+        auec_periods=period_rows, auec_since=auec_since,
+        auec_log=sorted(([ts, kind.replace("_", " ").title(), round(a),
+                          period_name(period_of(ts or s["start"])), s["file"]] for ts, kind, a, s in money_events),
+                        key=lambda r: r[0] or datetime.min),
         players=players_rows,
         totals=T, deaths=deaths_rows, kills=kill_rows, vehicles=vehicle_rows, contracts=contract_rows,
         shop=shop_rows, commodities=commodity_rows, qt=qt_rows, sessions=session_rows,
@@ -471,7 +573,7 @@ def analyse(sessions, me):
         contract_names=contract_names, killed_ships=killed_ships, lost_ships=lost_ships,
         death_causes=death_causes, weapons=weapons, victims=victims, killers=killers,
         items_bought=items_bought, per_day=per_day,
-        raw=sorted(([ts, kind, line, s["file"]] for s in sessions for ts, kind, line in s["raw"]),
+        raw=sorted(([ts, kind, line, s["file"]] for s in stat_sessions for ts, kind, line in s["raw"]),
                    key=lambda r: r[0] or datetime.min))
 
 
@@ -517,6 +619,21 @@ def table_sheet(wb, title, headers, rows, filter_=True):
 
 
 NOTE_TEXT = "Note: current Star Citizen versions do not write kills or mission payouts to Game.log."
+ALL_TIME_TABS = ("Players Met", "aUEC", "aUEC Log")  # these ignore the wipe date
+
+
+def scope_text(data):
+    """What time range the stats cover, shown on every tab."""
+    if data.get("since"):
+        return (f"Stats since wipe {data['since']:%Y-%m-%d} (Wipe date is ticked). "
+                "Players Met and the aUEC tabs cover all time.")
+    return "Stats cover all time (Wipe date is off)."
+
+
+def tab_scope(data, title):
+    if not data.get("since"):
+        return "all time"
+    return "all time" if title in ALL_TIME_TABS else f"since wipe {data['since']:%Y-%m-%d}"
 
 
 def summary_rows(data):
@@ -536,6 +653,9 @@ def summary_rows(data):
         ["Objectives completed", t["objectives"]],
         ["Quantum jumps", t["qt_jumps"]],
         ["Injuries", t["injuries"]],
+        [f"Net aUEC since wipe ({data['auec_since']:%Y-%m-%d})" if data.get("auec_since") else "Net aUEC (all time)",
+         round(t["auec_net_current"])],
+        ["aUEC transfers offered to you", round(t["auec_transfers"])],
         ["aUEC spent in shops", round(t["spent_shops"])],
         ["aUEC spent on cargo (requested)", round(t["commodity_bought"])],
         ["aUEC from cargo sales (requested)", round(t["commodity_sold"])],
@@ -551,6 +671,9 @@ def top_lists(data):
             ("Contracts completed", data["contract_names"]),
             ("Quantum destinations", data["destinations"]),
             ("Crewed with (ship owners)", data["crew_with"])]
+
+
+MONEY_HEADERS = ["Transfers In", "Cargo Sales", "Shop Spend", "Cargo Bought", "Net aUEC"]
 
 
 def table_defs(data):
@@ -570,6 +693,8 @@ def table_defs(data):
         ("Ships Used", ["Ship", "Times Boarded"], data["ships_flown"].most_common(),
          [(["Main Ship of Session", "Hours"], [[k, round(v, 1)] for k, v in data["ship_hours"].most_common()]),
           (["Ship Owner (crewed with)", "Times"], data["crew_with"].most_common())]),
+        ("aUEC", ["Wipe", "Sessions", "First", "Last"] + MONEY_HEADERS, data["auec_periods"], []),
+        ("aUEC Log", ["Time", "Type", "aUEC", "Wipe", "Log File"], data["auec_log"], []),
         ("Players Met", ["Player", "Times Met (sessions)", "First Met", "Last Met", "Seen As"],
          data["players"], []),
         ("Quantum Travel", ["Time", "Ship", "Destination", "Raw Destination", "Log File"], data["qt"],
@@ -594,6 +719,7 @@ def build_workbook(data, me, out_path, n_files):
     rows = summary_rows(data)
     write_table(ws, ["Stat", "Value"], rows, start_row=4)
     ws.cell(row=len(rows) + 6, column=1, value=NOTE_TEXT).font = Font(italic=True)
+    ws.cell(row=len(rows) + 7, column=1, value=scope_text(data)).font = Font(italic=True, bold=True)
     col = 4
     for title, counter in top_lists(data):
         ws.cell(row=3, column=col, value=title).font = Font(bold=True)
@@ -621,6 +747,8 @@ DEFAULT_CONFIG = {
     "auto_update": False,  # update when Star Citizen closes
     "output_format": "excel",  # what auto-update writes: "excel" spreadsheet or compact "data" file
     "data_file": "",       # where the compact data file goes (blank = next to the program)
+    "wipe_enabled": True,      # aUEC totals restart at the wipe date(s)
+    "wipe_dates": "2026-05-13",  # "YYYY-MM-DD" or several, comma separated (the latest is the current wipe)
     "check_updates": True,     # look for a new release on GitHub (once a day, when the window opens)
     "last_update_check": "",
 }
@@ -730,7 +858,8 @@ def _dt(ms, base):
 
 
 def _needed_notification(text):
-    return bool(CONTRACT_RE.match(text.strip()) or INJURY_RE.match(text) or text.startswith("Objective Complete"))
+    return bool(CONTRACT_RE.match(text.strip()) or INJURY_RE.match(text) or text.startswith("Objective Complete")
+                or TRANSFER_RE.match(text.strip()))
 
 
 def encode_session(s):

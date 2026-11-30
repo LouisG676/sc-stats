@@ -37,6 +37,25 @@ Your folder and handle are kept in `sc_stats_config.json` next to the exe. They 
 | Quantum Travel | Jumps and destinations |
 | … | Plus injuries, shops and other events |
 
+### aUEC per wipe
+
+The **aUEC** tab totals your money per wipe. **aUEC Log** lists every money event behind those totals.
+
+| Column | Where it comes from in the logs |
+|---|---|
+| Transfers In | "Player wants to send you N UEC" requests |
+| Cargo Sales | Commodity sell requests |
+| Shop Spend | Successful shop purchases |
+| Cargo Bought | Commodity buy requests |
+| Net aUEC | Transfers In + Cargo Sales − Shop Spend − Cargo Bought |
+
+The game doesn't write mission payouts or your wallet balance to the log, so these are totals of logged events, not your balance.
+
+Wipes aren't in the logs either, so you set them in the **Wipe date** box in the top bar. It starts at the last wipe, **2026-05-13**.
+- With **Wipe date** ticked, **all stats restart at the latest wipe date**: Overview, Sessions, Daily, Deaths, Ships, Contracts, Quantum Travel, Shopping, Cargo and Raw Data. The exceptions are **Players Met**, **aUEC** and **aUEC Log**, which cover all time; the aUEC tab compares wipes. Every tab shows which range it covers, either "since wipe …" or "all time", and the Overview spells it out.
+- Enter several dates separated by commas, such as `2026-05-13, 2026-12-01`, to get one row per wipe. The latest date counts as the current wipe.
+- Press Enter in the box to apply. Untick **Wipe date** for all-time totals.
+
 **Raw Data** opens a filterable view of every logged event.
 
 Kills are not in the game's log in the current game version, so they can't be counted.

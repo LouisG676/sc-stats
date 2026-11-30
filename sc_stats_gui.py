@@ -126,13 +126,16 @@ class Table(ttk.Frame):
 
 
 class TableTab(ttk.Frame):
-    def __init__(self, parent, title, headers, rows, extras):
+    def __init__(self, parent, title, headers, rows, extras, scope=""):
         super().__init__(parent, style="Bg.TFrame", padding=px(12))
         top = ttk.Frame(self, style="Bg.TFrame")
         top.pack(fill="x", pady=(px(0), px(8)))
         ttk.Label(top, text=title, style="H2.TLabel").pack(side="left")
         self.count = ttk.Label(top, text="", style="Muted.TLabel")
         self.count.pack(side="left", padx=px(12))
+        if scope:  # which time range this tab covers (wipe date or all time)
+            ttk.Label(top, text=f"· {scope}", foreground=ACCENT if scope.startswith("since") else MUTED,
+                      background=BG).pack(side="left")
         self.search = tk.StringVar()
         entry = ttk.Entry(top, textvariable=self.search, width=32)
         entry.pack(side="right")
@@ -594,6 +597,15 @@ class App(tk.Tk):
         self.startup = tk.BooleanVar(value=os.path.isfile(S.STARTUP_FILE))
         ttk.Checkbutton(bar, text="Run on Windows startup", variable=self.startup,
                         command=lambda: S.set_run_on_startup(self.startup.get())).pack(side="left", padx=(px(18), 0))
+        self.wipe_on = tk.BooleanVar(value=bool(self.cfg.get("wipe_enabled")))
+        self.wipe_dates = tk.StringVar(value=self.cfg.get("wipe_dates", ""))
+        ttk.Checkbutton(bar, text="Wipe date", variable=self.wipe_on,
+                        command=self.apply_wipe).pack(side="left", padx=(px(18), px(4)))
+        wipe_entry = ttk.Entry(bar, textvariable=self.wipe_dates, width=12)
+        wipe_entry.pack(side="left")
+        wipe_entry.bind("<Return>", lambda e: self.apply_wipe(turn_on=True))
+        wipe_entry.bind("<FocusOut>", lambda e: self.apply_wipe(quiet=True))
+        self.wipe_entry = wipe_entry
         ttk.Label(bar, text="Save", style="PanelMuted.TLabel").pack(side="left", padx=(px(18), px(6)))
         self.out_fmt = tk.StringVar(value=FORMATS[1] if self.cfg.get("output_format") == "data" else FORMATS[0])
         fmt_box = ttk.Combobox(bar, textvariable=self.out_fmt, values=FORMATS, state="readonly", width=17)
@@ -705,6 +717,7 @@ class App(tk.Tk):
         def work():
             try:
                 sessions, history, n = S.load_sessions(folder, progress=lambda i, t: self.jobs.put(("progress", i, t)))
+                self.all_sessions, self.all_n, self.all_history = sessions + history, n, len(history)
                 data = S.analyse(sessions + history, handle)
                 data["history_sessions"] = len(history)
                 created = None
@@ -981,7 +994,7 @@ class App(tk.Tk):
             self.nametowidget(t).destroy()
         self.nb.add(self.overview(), text="Overview")
         for title, headers, rows, extras in S.table_defs(self.data):
-            self.nb.add(TableTab(self.nb, title, headers, rows, extras), text=title)
+            self.nb.add(TableTab(self.nb, title, headers, rows, extras, S.tab_scope(self.data, title)), text=title)
         if select < len(self.nb.tabs()):
             self.nb.select(select)
 
@@ -990,7 +1003,9 @@ class App(tk.Tk):
         t = self.data["totals"]
         ttk.Label(f, text=f"Pilot  {self.cfg['handle']}", style="H2.TLabel").pack(anchor="w")
         ttk.Label(f, text=f"{self.n_files} logs · {t['hours']:.1f} hours · times shown in your local time",
-                  style="Muted.TLabel").pack(anchor="w", pady=(px(0), px(10)))
+                  style="Muted.TLabel").pack(anchor="w")
+        ttk.Label(f, text=S.scope_text(self.data), foreground=ACCENT if self.data.get("since") else MUTED,
+                  background=BG).pack(anchor="w", pady=(px(2), px(10)))
 
         grid = ttk.Frame(f, style="Bg.TFrame")
         grid.pack(fill="x")
@@ -1023,6 +1038,39 @@ class App(tk.Tk):
             self.raw_win.focus_force()
             return
         self.raw_win = RawDataWindow(self, state)
+
+    def apply_wipe(self, turn_on=False, quiet=False):
+        """Wipe date toggle / box: aUEC totals restart at the date (several dates, comma separated, = one row per wipe)."""
+        text = self.wipe_dates.get().strip()
+        try:
+            dates = S.parse_wipe_dates(text)
+        except ValueError as e:
+            if not quiet:
+                self.set_status(f"Wipe date: {e}", BAD)
+            return
+        if turn_on and dates:
+            self.wipe_on.set(True)
+        if self.wipe_on.get() and not dates:
+            self.wipe_on.set(False)
+            if not quiet:
+                self.set_status("Type a wipe date like 2026-10-01 first.", BAD)
+        on = self.wipe_on.get()
+        if on == bool(self.cfg.get("wipe_enabled")) and text == self.cfg.get("wipe_dates", ""):
+            return  # nothing changed
+        self.cfg.update(wipe_enabled=on, wipe_dates=text)
+        S.save_config(self.cfg)
+        if getattr(self, "all_sessions", None) is None or self.loading:
+            return
+        self.loading = True
+        handle = self.handle.get().strip()
+
+        def work():
+            data = S.analyse(self.all_sessions, handle)
+            data["history_sessions"] = self.all_history
+            self.jobs.put(("done", data, self.all_n, None))
+        self.refresh_reason = f"stats since wipe {dates[-1]:%Y-%m-%d}" if on else "stats for all time"
+        threading.Thread(target=work, daemon=True).start()
+        self.start_poll()
 
     def set_format(self):
         fmt = "data" if self.out_fmt.get() == FORMATS[1] else "excel"
