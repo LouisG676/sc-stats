@@ -22,8 +22,9 @@ from ctypes import wintypes
 GAME_EXE = "starcitizen.exe"
 POLL_MS = 15000
 FLUSH_DELAY_MS = 15000  # give the game time to finish writing Game.log
-VERSION = "1.0.4"  # shown in the window's bottom-right corner and the tray menu
+VERSION = "1.0.5"  # shown in the window's bottom-right corner and the tray menu
 FROZEN = getattr(sys, "frozen", False)  # running as SCStats.exe
+WEB_VIEW = False  # web view (sc_web.py) is built but on hold: no checkbox, nothing served while False
 # settings live next to the program (next to the .exe when built), never inside it
 APP_DIR = os.path.dirname(sys.executable) if FROZEN else os.path.dirname(os.path.abspath(__file__))
 RES_DIR = getattr(sys, "_MEIPASS", APP_DIR)  # files bundled inside the .exe
@@ -114,12 +115,13 @@ ERROR_ALREADY_EXISTS = 183
 WM_DESTROY, WM_COMMAND, WM_TIMER, WM_NULL = 0x0002, 0x0111, 0x0113, 0x0000
 WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_CONTEXTMENU = 0x0203, 0x0205, 0x007B
 WM_TRAY = 0x8000 + 1  # WM_APP + 1
+WM_SETTINGS = 0x8000 + 2  # the window changed a setting the watcher uses (web view)
 NIM_ADD, NIM_MODIFY, NIM_DELETE, NIM_SETVERSION = 0, 1, 2, 4
 NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_SHOWTIP = 0x1, 0x2, 0x4, 0x80
 MF_STRING, MF_GRAYED, MF_CHECKED, MF_SEPARATOR = 0x0, 0x1, 0x8, 0x800
 TPM_RIGHTBUTTON, TPM_RETURNCMD, TPM_NONOTIFY = 0x2, 0x100, 0x80
 TIMER_POLL, TIMER_FLUSH = 1, 2
-CMD_OPEN, CMD_UPDATE, CMD_TOGGLE, CMD_EXIT = 101, 102, 103, 104
+CMD_OPEN, CMD_UPDATE, CMD_TOGGLE, CMD_EXIT, CMD_WEB = 101, 102, 103, 104, 105
 
 
 class PROCESSENTRY32W(ctypes.Structure):
@@ -258,6 +260,12 @@ class TrayWatcher:
         self.updating = False
         self.auto = auto_update_on()
         self.last_tip = ""
+        self.web = None         # the web view server while it's switched on
+        self.web_key = None     # (port, link key) it serves
+        self.outside_port = None  # port the router forwards to this PC ("Allow outside home network")
+        self.outside_ok = False
+        self.outside_busy = False
+        self.outside_at = 0.0
         self._proc = WNDPROC(self.wndproc)  # keep a reference so it isn't garbage-collected
         hinst = k32.GetModuleHandleW(None)
         wc = WNDCLASSW(lpfnWndProc=self._proc, hInstance=hinst, lpszClassName="SCStatsWatcherWindow")
@@ -273,6 +281,73 @@ class TrayWatcher:
         self.add_icon()
         u32.SetTimer(self.hwnd, TIMER_POLL, POLL_MS, None)
         self.check()
+
+    # ---- web view (off unless ticked in the window; the server code is only loaded when it's on)
+    def sync_web(self, cfg=None):
+        cfg = _load_config() if cfg is None else cfg
+        want = None
+        if WEB_VIEW and cfg.get("web_enabled") and cfg.get("web_token"):
+            try:
+                want = (int(cfg.get("web_port") or 8765), str(cfg["web_token"]))
+            except (TypeError, ValueError):
+                want = (8765, str(cfg["web_token"]))
+        if want != self.web_key:
+            if self.web:
+                self.web.stop()
+                self.web = None
+            self.web_key = None
+            if want:
+                try:
+                    import sc_web
+                    self.web = sc_web.WebServer(*want)
+                    self.web_key = want
+                except Exception:
+                    self.web = None  # port in use etc.; tried again on the next check
+        self.sync_outside(want[0] if want and self.web and cfg.get("web_outside") else None)
+
+    def sync_outside(self, port):
+        """Keep the router forwarding `port` to this PC (None = stop). Router calls run in a thread."""
+        if port is None:
+            if self.outside_port:
+                import threading
+                import sc_web
+                old, self.outside_port, self.outside_ok = self.outside_port, None, False
+                threading.Thread(target=lambda: (sc_web.close_router_port(old), sc_web.write_status()),
+                                 daemon=True).start()
+            return
+        import time
+        if self.outside_busy:
+            return
+        renew = 3600 if self.outside_ok else 600  # renew hourly; retry a failure every 10 minutes
+        if self.outside_port == port and time.monotonic() - self.outside_at < renew:
+            return
+        import threading
+        import sc_web
+        old = self.outside_port if self.outside_port not in (None, port) else None
+        first = self.outside_port != port
+        self.outside_busy, self.outside_port, self.outside_at = True, port, time.monotonic()
+
+        def work():
+            try:
+                if old:
+                    sc_web.close_router_port(old)
+                if first:
+                    sc_web.write_status(port=port, state="trying")
+                ip = sc_web.open_router_port(port)
+                self.outside_ok = True
+                sc_web.write_status(port=port, public_ip=ip)
+            except Exception as e:
+                self.outside_ok = False
+                sc_web.write_status(port=port, error=str(e))
+            finally:
+                self.outside_busy = False
+        threading.Thread(target=work, daemon=True).start()
+
+    def open_web(self):
+        cfg = _load_config()
+        if self.web and cfg.get("web_token"):
+            import sc_web
+            os.startfile(sc_web.links(cfg)[0])
 
     # ---- tray icon
     def _nid(self, flags):
@@ -306,7 +381,9 @@ class TrayWatcher:
 
     # ---- game tracking
     def check(self):
-        self.auto = auto_update_on()  # may have been changed in the SC Stats window
+        cfg = _load_config()
+        self.auto = bool(cfg.get("auto_update", True))  # may have been changed in the SC Stats window
+        self.sync_web(cfg)
         if self.game:
             pid, handle = self.game
             exited = (k32.WaitForSingleObject(handle, 0) == 0) if handle else (find_game_pid() != pid)
@@ -342,6 +419,8 @@ class TrayWatcher:
         u32.AppendMenuW(menu, MF_STRING, CMD_UPDATE, "Update spreadsheet now")
         u32.AppendMenuW(menu, MF_STRING | (MF_CHECKED if self.auto else 0), CMD_TOGGLE,
                         "Auto-update when Star Citizen closes")
+        if self.web:
+            u32.AppendMenuW(menu, MF_STRING, CMD_WEB, "Open web view")
         u32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
         u32.AppendMenuW(menu, MF_STRING, CMD_EXIT, "Exit")
         u32.SetMenuDefaultItem(menu, CMD_OPEN, 0)
@@ -362,10 +441,20 @@ class TrayWatcher:
             self.auto = not auto_update_on()
             set_auto_update(self.auto)
             self.set_tip()
+        elif cmd == CMD_WEB:
+            self.open_web()
         elif cmd == CMD_EXIT:
             self.quit()
 
     def quit(self):
+        if self.web:
+            self.web.stop()
+            self.web = None
+        if self.outside_port:  # take the router forward away too
+            import sc_web
+            sc_web.close_router_port(self.outside_port)
+            sc_web.write_status()
+            self.outside_port = None
         shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._nid(0)))
         u32.DestroyWindow(self.hwnd)
 
@@ -384,6 +473,9 @@ class TrayWatcher:
                     open_app()
                 elif event in (WM_RBUTTONUP, WM_CONTEXTMENU):
                     self.show_menu()
+                return 0
+            if msg == WM_SETTINGS:
+                self.sync_web()
                 return 0
             if msg == self.taskbar_created:  # Explorer restarted: put the icon back
                 self.add_icon()

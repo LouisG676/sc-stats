@@ -5,6 +5,9 @@ SC_Stats_*.xlsx
 *.log
 logbackups/
 stats/
+sc_stats_web.html
+sc_stats_web_status.json
+*.tmp
 
 # build output (the exe is published as a GitHub release instead)
 dist/
@@ -12,6 +15,10 @@ build/
 *.spec
 __pycache__/
 *.pyc
+
+# held back until web view goes live
+web_view_readme_draft.md
+docs/held/
 
 # local build script
 Build SCStats.exe.bat

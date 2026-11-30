@@ -96,6 +96,13 @@ set /a n+=1
 if %n% lss 60 goto retry
 del "{new}" >nul 2>&1
 :ok
+rem the new exe must unpack its own files, not look for this old copy's (already deleted) temp folder
+set PYINSTALLER_RESET_ENVIRONMENT=1
+set _MEIPASS2=
+set _PYI_APPLICATION_HOME_DIR=
+set _PYI_ARCHIVE_FILE=
+set _PYI_PARENT_PROCESS_LEVEL=
+set _PYI_SPLASH_IPC=
 start "" "{exe}"
 (goto) 2>nul & del "%~f0"
 """

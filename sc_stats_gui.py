@@ -11,6 +11,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import sc_stats as S
 import sc_update as U
+from sc_watcher import WEB_VIEW  # web view on hold while False
 
 BG = "#0e131b"
 PANEL = "#151c28"
@@ -606,6 +607,16 @@ class App(tk.Tk):
         wipe_entry.bind("<Return>", lambda e: self.apply_wipe(turn_on=True))
         wipe_entry.bind("<FocusOut>", lambda e: self.apply_wipe(quiet=True))
         self.wipe_entry = wipe_entry
+        if WEB_VIEW:
+            self.web_on = tk.BooleanVar(value=bool(self.cfg.get("web_enabled")))
+            ttk.Checkbutton(bar, text="Web view", variable=self.web_on,
+                            command=self.toggle_web).pack(side="left", padx=(px(18), 0))
+            self.web_out = tk.BooleanVar(value=bool(self.cfg.get("web_outside")))
+            self.web_out_box = ttk.Checkbutton(bar, text="Outside home network", variable=self.web_out,
+                                               command=self.toggle_outside)
+            self.web_out_box.pack(side="left", padx=(px(10), 0))
+            if not self.web_on.get():
+                self.web_out_box.state(["disabled"])
         ttk.Label(bar, text="Save", style="PanelMuted.TLabel").pack(side="left", padx=(px(18), px(6)))
         self.out_fmt = tk.StringVar(value=FORMATS[1] if self.cfg.get("output_format") == "data" else FORMATS[0])
         fmt_box = ttk.Combobox(bar, textvariable=self.out_fmt, values=FORMATS, state="readonly", width=17)
@@ -620,6 +631,16 @@ class App(tk.Tk):
         self.ver_label = ttk.Label(footer, text=f"v{S.VERSION}", style="Version.TLabel", cursor="hand2")
         self.ver_label.pack(side="right")
         self.ver_label.bind("<Button-1>", lambda e: self.check_updates(force=True))
+        self.web_check_id = None
+        if WEB_VIEW:
+            self.web_label = ttk.Label(footer, text="", style="Version.TLabel", cursor="hand2")
+            self.web_label.pack(side="left")
+            self.web_label.bind("<Button-1>", lambda e: self.copy_web_link())
+            self.web_open = ttk.Label(footer, text="Open", style="Version.TLabel", foreground=ACCENT, cursor="hand2")
+            self.web_open.bind("<Button-1>", lambda e: self.open_web_link())
+            self.out_label = ttk.Label(footer, text="", style="Version.TLabel", cursor="hand2")
+            self.out_label.bind("<Button-1>", lambda e: self.copy_web_link(outside=True))
+            self.after(300, self.show_web_link)
 
         self.nb = ttk.Notebook(self)
         self.nb.pack(fill="both", expand=True, pady=(px(8), px(0)))
@@ -982,6 +1003,7 @@ class App(tk.Tk):
             note = f" · {self.refresh_reason}"
         self.refresh_reason = None
         self.set_status(f"✔ {n} logs{extra} loaded · {datetime.now():%H:%M}{note}", GOOD)
+        self.write_web_page()
         if self.pending_refresh:  # a signal arrived while loading: load once more
             self.pending_refresh = False
             self.refresh_reason = "new session added"
@@ -1071,6 +1093,111 @@ class App(tk.Tk):
         self.refresh_reason = f"stats since wipe {dates[-1]:%Y-%m-%d}" if on else "stats for all time"
         threading.Thread(target=work, daemon=True).start()
         self.start_poll()
+
+    # --------------------------------------------------------- web view --
+    def toggle_web(self):
+        """Web view checkbox: the tray watcher serves your stats page on your home network."""
+        on = self.web_on.get()
+        self.cfg["web_enabled"] = on
+        if on and not self.cfg.get("web_token"):
+            import sc_web
+            self.cfg["web_token"] = sc_web.new_token()
+        S.save_config(self.cfg)
+        if on:
+            self.write_web_page()
+            if MANAGE_WATCHER and not S.watcher_running():
+                threading.Thread(target=S.start_watcher, daemon=True).start()  # it serves the page
+        S.tell_watcher_settings_changed()
+        self.web_out_box.state(["!disabled"] if on else ["disabled"])
+        self.show_web_link(check=on)
+
+    def toggle_outside(self):
+        """Outside home network: the watcher asks the router (UPnP) to forward the web view port to this PC."""
+        on = self.web_out.get()
+        if on and not messagebox.askyesno(
+                "Allow outside your home network?",
+                f"Your router will be asked to open port {self.cfg.get('web_port', 8765)} to this PC, so the web "
+                "view link works from anywhere (mobile data, a friend's house).\n\n"
+                "Only someone with the full link can see the page, and it only shows your stats, but the "
+                "connection isn't encrypted. Untick this to close the port again.\n\nContinue?", parent=self):
+            self.web_out.set(False)
+            return
+        self.cfg["web_outside"] = on
+        S.save_config(self.cfg)
+        S.tell_watcher_settings_changed()
+        self.show_web_link(check=True)
+
+    def write_web_page(self):
+        if not (WEB_VIEW and self.cfg.get("web_enabled") and self.data):
+            return
+        data, handle, n = self.data, self.cfg.get("handle", ""), self.n_files
+        threading.Thread(target=lambda: S.write_web_page(data, handle, n, dict(self.cfg)), daemon=True).start()
+
+    def web_link(self):
+        import sc_web
+        return sc_web.links(self.cfg)[0]
+
+    def show_web_link(self, check=False, tries=0):
+        """Footer: the link to the web view (click to copy), or nothing when it's off."""
+        if self.web_check_id:
+            self.after_cancel(self.web_check_id)
+            self.web_check_id = None
+        import sc_web
+        if not self.cfg.get("web_enabled"):
+            self.web_label.config(text="", foreground=MUTED)
+            self.web_open.pack_forget()
+            self.out_label.pack_forget()
+            return
+        link = self.web_link()
+        self.web_label.config(text=f"Web view (home Wi-Fi): {link}  (click to copy)", foreground=MUTED)
+        self.web_open.pack(side="left", padx=(px(10), 0))
+        outside_pending = False
+        if self.cfg.get("web_outside"):
+            out, problem = sc_web.outside_link(self.cfg)
+            if out:
+                self.out_label.config(text=f"Outside: {out}  (click to copy)", foreground=GOOD)
+            elif problem:
+                self.out_label.config(text=f"Outside: {problem}", foreground=BAD)
+            else:
+                outside_pending = True
+                self.out_label.config(text="Outside: asking your router to open the port…", foreground=MUTED)
+            self.out_label.pack(side="left", padx=(px(18), 0))
+        else:
+            self.out_label.pack_forget()
+        if check:  # confirm the watcher is serving it (it may take a moment to start)
+            def work():
+                ok = sc_web.reachable(self.cfg)
+                self.after(0, lambda: self.web_checked(ok, tries, outside_pending))
+            threading.Thread(target=work, daemon=True).start()
+
+    def web_checked(self, ok, tries, outside_pending=False):
+        if not self.cfg.get("web_enabled"):
+            return
+        if ok:
+            self.web_label.config(foreground=GOOD)
+            self.set_status("✔ Web view on: open the link at the bottom on your phone. "
+                            "If Windows asks, allow SC Stats on private networks.", GOOD)
+        if (not ok or outside_pending) and tries < 20:
+            self.web_check_id = self.after(1500, lambda: self.show_web_link(check=True, tries=tries + 1))
+        elif not ok:
+            self.web_label.config(foreground=BAD)
+            self.set_status(f"Web view isn't answering: is the tray icon running, or is port "
+                            f"{self.cfg.get('web_port', 8765)} used by another program?", BAD)
+
+    def copy_web_link(self, outside=False):
+        if not self.cfg.get("web_enabled"):
+            return
+        import sc_web
+        link = sc_web.outside_link(self.cfg)[0] if outside else self.web_link()
+        if not link:
+            return
+        self.clipboard_clear()
+        self.clipboard_append(link)
+        self.set_status(f"✔ {'Outside' if outside else 'Home Wi-Fi'} web view link copied", GOOD)
+
+    def open_web_link(self):
+        import webbrowser
+        webbrowser.open(self.web_link())
 
     def set_format(self):
         fmt = "data" if self.out_fmt.get() == FORMATS[1] else "excel"

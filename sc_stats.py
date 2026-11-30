@@ -751,6 +751,10 @@ DEFAULT_CONFIG = {
     "wipe_dates": "2026-05-13",  # "YYYY-MM-DD" or several, comma separated (the latest is the current wipe)
     "check_updates": True,     # look for a new release on GitHub (once a day, when the window opens)
     "last_update_check": "",
+    "web_enabled": False,      # web view: the tray watcher serves your stats page on your home network
+    "web_outside": False,      # also reachable from outside your home network (router port forward via UPnP)
+    "web_port": 8765,
+    "web_token": "",           # private part of the web view link (made when web view is first switched on)
 }
 
 
@@ -1031,7 +1035,32 @@ def generate(cfg, spreadsheet=True):
     outs = [dpath]
     if spreadsheet and cfg.get("output_format") != "data":
         outs.insert(0, save_workbook(data, cfg["handle"], spreadsheet_path(cfg), n))
+    write_web_page(data, cfg["handle"], n, cfg)
     return outs, data, n, added
+
+
+def write_web_page(data, handle, n_files, cfg=None):
+    """Refresh the web view page, if web view is on. Never stops anything else from working."""
+    from sc_watcher import WEB_VIEW
+    cfg = load_config() if cfg is None else cfg
+    if not (WEB_VIEW and cfg.get("web_enabled")):
+        return None
+    try:
+        import sc_web
+        return sc_web.write_page(data, handle, n_files)
+    except Exception:
+        return None
+
+
+def tell_watcher_settings_changed():
+    """Make the tray watcher pick up the web view setting now instead of on its next 15-second check."""
+    import ctypes
+    u = ctypes.windll.user32
+    u.FindWindowW.restype = ctypes.c_void_p
+    h = u.FindWindowW("SCStatsWatcherWindow", None)
+    if h:
+        u.PostMessageW(ctypes.c_void_p(h), 0x8000 + 2, 0, 0)  # sc_watcher.WM_SETTINGS
+    return bool(h)
 
 
 def _size_text(path):

@@ -6,6 +6,10 @@ A small Windows app that reads your Star Citizen `Game.log` and `logbackups` and
 
 Everything runs locally. Nothing is uploaded anywhere.
 
+![The SC Stats window, Overview tab](docs/images/overview.png)
+
+<sub>Screenshots use real stats with personal details replaced: player names are shown as Pilot_NN, and the folder is an example.</sub>
+
 ## Download
 
 Get **SCStats.exe** from the [latest release](../../releases/latest). You don't need to install anything.
@@ -37,6 +41,12 @@ Your folder and handle are kept in `sc_stats_config.json` next to the exe. They 
 | Quantum Travel | Jumps and destinations |
 | … | Plus injuries, shops and other events |
 
+Every table can be sorted by clicking a column heading and filtered with the **Search** box.
+
+![Sessions tab](docs/images/sessions.png)
+
+![Players Met tab, with player names replaced](docs/images/players.png)
+
 ### aUEC per wipe
 
 The **aUEC** tab totals your money per wipe. **aUEC Log** lists every money event behind those totals.
@@ -48,6 +58,8 @@ The **aUEC** tab totals your money per wipe. **aUEC Log** lists every money even
 | Shop Spend | Successful shop purchases |
 | Cargo Bought | Commodity buy requests |
 | Net aUEC | Transfers In + Cargo Sales − Shop Spend − Cargo Bought |
+
+![aUEC tab: one row per wipe](docs/images/auec.png)
 
 The game doesn't write mission payouts or your wallet balance to the log, so these are totals of logged events, not your balance.
 
@@ -117,7 +129,7 @@ python sc_launcher.py --update   # update once, then exit
 
 ```
 pip install pyinstaller openpyxl
-python -m PyInstaller --onefile --noconsole --name SCStats --icon sc_stats.ico --add-data "sc_stats.ico;." --hidden-import sc_stats_gui --hidden-import sc_watcher --hidden-import sc_update sc_launcher.py
+python -m PyInstaller --onefile --noconsole --name SCStats --icon sc_stats.ico --add-data "sc_stats.ico;." --hidden-import sc_stats_gui --hidden-import sc_watcher --hidden-import sc_update --hidden-import sc_web sc_launcher.py
 ```
 
 The exe is written to `dist\`. No logs, configs or data files are bundled.
@@ -131,4 +143,6 @@ The exe is written to `dist\`. No logs, configs or data files are bundled.
 | `sc_stats_gui.py` | The tkinter GUI |
 | `sc_update.py` | Checks GitHub releases and installs updates |
 | `sc_watcher.py` | Tray watcher: lightweight, standard library only |
+| `sc_web.py` | Web view (in development and switched off): builds a stats web page and serves it |
+| `docs/images/` | README screenshots |
 | `sc_stats.ico` | App icon |
