@@ -12,3 +12,6 @@ build/
 *.spec
 __pycache__/
 *.pyc
+
+# local build script
+Build SCStats.exe.bat

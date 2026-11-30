@@ -1,5 +1,7 @@
 # SC Stats
 
+> **Note:** This app was made using [Claude](https://claude.ai), Anthropic's AI assistant. It is intended for use between my Star Citizen org mates.
+
 A small Windows app that reads your Star Citizen `Game.log` and `logbackups` and turns them into stats tables. It can also run as a tray watcher that updates the stats each time the game closes.
 
 Everything runs locally. Nothing is uploaded anywhere.
@@ -96,7 +98,7 @@ python sc_launcher.py --update   # update once, then exit
 
 ```
 pip install pyinstaller openpyxl
-"Build SCStats.exe.bat"
+python -m PyInstaller --onefile --noconsole --name SCStats --icon sc_stats.ico --add-data "sc_stats.ico;." --hidden-import sc_stats_gui --hidden-import sc_watcher --hidden-import sc_update sc_launcher.py
 ```
 
 The exe is written to `dist\`. No logs, configs or data files are bundled.
