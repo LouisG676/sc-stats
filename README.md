@@ -60,6 +60,18 @@ Its menu has **Open SC Stats**, **Update now**, an **Auto-update** toggle and **
 
 If SC Stats is already open, opening it again focuses and refreshes that window instead of opening a second one.
 
+## App updates
+
+SC Stats checks GitHub for a newer release, at most once a day:
+- **In the window:** after your logs have finished loading.
+- **After a game session:** once the tray watcher's update has processed the logs, if no window is open.
+
+If a newer version exists, SC Stats asks first. It then downloads the new `SCStats.exe`, checks it, swaps it in once the app has closed, and starts it again. Your settings and data are kept.
+
+Click the version number in the bottom-right corner to check right away.
+
+Running from source, it only offers to open the download page.
+
 ## Data file
 
 `sc_stats_data.scstats` keeps every finished session, so your history survives after the game deletes old logs.
@@ -96,5 +108,6 @@ The exe is written to `dist\`. No logs, configs or data files are bundled.
 | `sc_launcher.py` | Exe entry point that routes `--watch`, `--update` and the GUI |
 | `sc_stats.py` | Log parsing, analysis, config, data file, spreadsheet and auto-find |
 | `sc_stats_gui.py` | The tkinter GUI |
+| `sc_update.py` | Checks GitHub releases and installs updates |
 | `sc_watcher.py` | Tray watcher: lightweight, standard library only |
 | `sc_stats.ico` | App icon |

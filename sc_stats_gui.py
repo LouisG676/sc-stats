@@ -10,6 +10,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import sc_stats as S
+import sc_update as U
 
 BG = "#0e131b"
 PANEL = "#151c28"
@@ -604,7 +605,9 @@ class App(tk.Tk):
 
         footer = ttk.Frame(self, style="Bg.TFrame", padding=(px(12), px(2), px(12), px(4)))
         footer.pack(side="bottom", fill="x")
-        ttk.Label(footer, text=f"v{S.VERSION}", style="Version.TLabel").pack(side="right")
+        self.ver_label = ttk.Label(footer, text=f"v{S.VERSION}", style="Version.TLabel", cursor="hand2")
+        self.ver_label.pack(side="right")
+        self.ver_label.bind("<Button-1>", lambda e: self.check_updates(force=True))
 
         self.nb = ttk.Notebook(self)
         self.nb.pack(fill="both", expand=True, pady=(px(8), px(0)))
@@ -892,6 +895,56 @@ class App(tk.Tk):
             self.refresh_reason = "new session added"
             self.load()
 
+    # ---------------------------------------------------------- updates --
+    def check_updates(self, force=False):
+        """Ask GitHub for a newer release in the background (without force: once a day)."""
+        if getattr(self, "updating", False):
+            return
+        self.updating = True
+        if force:
+            self.ver_label.config(text=f"v{S.VERSION} · checking…")
+
+        def work():
+            rel = U.check(S.load_config, S.save_config, force=force)
+            online = rel is not None or not force or U.latest_release() is not None
+            self.after(0, lambda: self.update_found(rel, force, online))
+        threading.Thread(target=work, daemon=True).start()
+
+    def update_found(self, rel, force, online):
+        self.updating = False
+        self.ver_label.config(text=f"v{S.VERSION}")
+        if not rel:
+            if force:
+                self.status.config(text="You have the latest version." if online else "Couldn't reach GitHub.")
+            return
+        if not U.can_self_update():
+            if messagebox.askyesno("Update available", f"SC Stats {rel['tag']} is available (you have v{S.VERSION}).\n\n"
+                                   "Open the download page?", parent=self):
+                import webbrowser
+                webbrowser.open(rel["page"])
+            return
+        if not rel.get("exe_url"):
+            return
+        if not messagebox.askyesno("Update available", f"SC Stats {rel['tag']} is available (you have v{S.VERSION}).\n\n"
+                                   "Download and install it now? SC Stats restarts when it's done.", parent=self):
+            return
+        self.updating = True
+        self.status.config(text=f"Downloading {rel['tag']}…")
+
+        def work():
+            try:
+                path = U.download(rel, lambda f: self.after(0, lambda: self.status.config(
+                    text=f"Downloading {rel['tag']}… {f:.0%}")))
+                self.after(0, lambda: self.install_update(path))
+            except Exception as e:
+                self.after(0, lambda: (setattr(self, "updating", False),
+                                       self.status.config(text=f"Update failed: {e}")))
+        threading.Thread(target=work, daemon=True).start()
+
+    def install_update(self, path):
+        U.apply_update(path)
+        self.close()
+
     def close(self):
         if self.poll_id:
             self.after_cancel(self.poll_id)
@@ -920,6 +973,8 @@ class App(tk.Tk):
             self.pending_refresh = False
             self.refresh_reason = "new session added"
             self.after(50, self.load)
+        elif MANAGE_WATCHER:
+            self.after(500, self.check_updates)  # all processing done; asks GitHub at most once a day
 
     def render_tabs(self, select=0):
         for t in self.nb.tabs():

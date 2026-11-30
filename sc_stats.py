@@ -621,6 +621,8 @@ DEFAULT_CONFIG = {
     "auto_update": False,  # update when Star Citizen closes
     "output_format": "excel",  # what auto-update writes: "excel" spreadsheet or compact "data" file
     "data_file": "",       # where the compact data file goes (blank = next to the program)
+    "check_updates": True,     # look for a new release on GitHub (once a day, when the window opens)
+    "last_update_check": "",
 }
 
 
@@ -1011,6 +1013,31 @@ def update_after_game():
     except Exception as e:
         if auto:
             popup("SC Stats - error", f"Couldn't update your stats:\n{e}")
+    offer_app_update()
+
+
+def offer_app_update():
+    """After the logs are processed: offer a newer release from GitHub (at most once a day).
+    An open window does its own check after it refreshes, so this only runs when none is open."""
+    import sc_update as U
+    from sc_watcher import FROZEN
+    import ctypes
+    if not FROZEN or ctypes.windll.user32.FindWindowW("TkTopLevel", "SC Stats"):
+        return
+    rel = U.check(load_config, save_config)
+    if not rel or not rel.get("exe_url"):
+        return
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    yes = messagebox.askyesno("SC Stats update", f"SC Stats {rel['tag']} is available (you have v{VERSION}).\n\n"
+                              "Download and install it now? SC Stats opens when it's done.", parent=root)
+    root.destroy()
+    if yes:
+        try:
+            U.apply_update(U.download(rel))
+        except Exception as e:
+            popup("SC Stats - update failed", f"Couldn't download the update:\n{e}")
 
 
 # -------------------------------------------------------------------- main --
