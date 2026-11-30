@@ -16,9 +16,5 @@ build/
 __pycache__/
 *.pyc
 
-# held back until web view goes live
-web_view_readme_draft.md
-docs/held/
-
 # local build script
 Build SCStats.exe.bat

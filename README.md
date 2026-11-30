@@ -4,7 +4,7 @@
 
 A small Windows app that reads your Star Citizen `Game.log` and `logbackups` and turns them into stats tables. It can also run as a tray watcher that updates the stats each time the game closes.
 
-Everything runs locally. Nothing is uploaded anywhere.
+Everything runs locally. Nothing is uploaded anywhere. The optional [web view](#web-view), off by default, is served from your own PC.
 
 ![The SC Stats window, Overview tab](docs/images/overview.png)
 
@@ -82,6 +82,37 @@ Kills are not in the game's log in the current game version, so they can't be co
   - *Data file + Excel* also writes `SC_Stats_<handle>.xlsx` next to the app.
   - *Data file only* writes just the data file.
 
+## Web view
+
+See your stats on your phone or another computer. It's **off by default**: nothing is served until you tick the box.
+
+<img src="docs/images/web_view_phone.png" alt="The web view on a phone" width="300">
+
+1. Tick **Web view** in the top bar.
+2. The link appears at the bottom of the window. Click it to copy it, or click **Open**. The tray menu also has **Open web view**.
+3. The first time, Windows asks whether SC Stats may use the network. Click **Allow**; private networks are enough.
+4. Open the link on a device on the same Wi-Fi.
+
+The page has the Overview and every tab, with sorting and a filter box, and fits phone screens. It updates whenever SC Stats loads your logs or the tray watcher updates after a game. Reload the page to see the latest.
+
+The tray watcher serves the page, so it works while the SC Stats window is closed. When Web view is off, nothing is served.
+
+**Privacy:** only the exact link works; every other address on the port gets "not found". The link contains a random 12-character key, not your handle or anything personal. Don't share it with anyone you don't want seeing your stats.
+
+### Outside your home network
+
+Tick **Outside home network** as well to open the page from anywhere, such as on mobile data. SC Stats asks first, then:
+- asks your router through **UPnP** to forward port **8765** to your PC, and renews that every hour
+- shows a second link with your internet address at the bottom of the window
+- removes the forward when you untick the box or exit the tray icon
+
+Things to know:
+- **UPnP must be on** in your router. If it's off, the window says so. You can turn it on, or forward TCP port 8765 to your PC by hand.
+- **Some providers share one internet address between customers (CGNAT).** Then nothing from outside can reach your PC, and the window tells you. Use [Tailscale](https://tailscale.com) instead: install it on your PC and phone, then open the home link using your PC's Tailscale address.
+- **Test the outside link on mobile data, not your Wi-Fi.** Many routers don't let devices at home use the home's own internet address.
+- **The connection isn't encrypted.** Anyone with the link can see your stats, nothing else.
+- If you clicked **Cancel** on the Windows network prompt, Windows blocks SC Stats. To fix it, go to *Windows Security → Firewall & network protection → Allow an app through firewall*, find SCStats, and tick **Private**.
+
 ## Tray watcher
 
 Opening the exe also starts a tray watcher. You'll find it under the hidden icons (^) in the taskbar. It is built to use as little CPU as possible:
@@ -89,7 +120,7 @@ Opening the exe also starts a tray watcher. You'll find it under the hidden icon
 - It runs at idle priority.
 - It processes the logs only after the game closes.
 
-Its menu has **Open SC Stats**, **Update now**, an **Auto-update** toggle and **Exit**.
+Its menu has **Open SC Stats**, **Update now**, an **Auto-update** toggle, **Open web view** (when Web view is on) and **Exit**.
 
 If SC Stats is already open, opening it again focuses and refreshes that window instead of opening a second one.
 
@@ -143,6 +174,6 @@ The exe is written to `dist\`. No logs, configs or data files are bundled.
 | `sc_stats_gui.py` | The tkinter GUI |
 | `sc_update.py` | Checks GitHub releases and installs updates |
 | `sc_watcher.py` | Tray watcher: lightweight, standard library only |
-| `sc_web.py` | Web view (in development and switched off): builds a stats web page and serves it |
+| `sc_web.py` | Web view: builds the page, serves it, and opens the router port for outside access |
 | `docs/images/` | README screenshots |
 | `sc_stats.ico` | App icon |
