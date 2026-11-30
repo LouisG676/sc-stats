@@ -1,0 +1,14 @@
+# personal data and settings (created on first run, never shared)
+sc_stats_config.json
+*.scstats
+SC_Stats_*.xlsx
+*.log
+logbackups/
+stats/
+
+# build output (the exe is published as a GitHub release instead)
+dist/
+build/
+*.spec
+__pycache__/
+*.pyc

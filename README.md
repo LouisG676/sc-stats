@@ -1,0 +1,100 @@
+# SC Stats
+
+A small Windows app that reads your Star Citizen `Game.log` and `logbackups` and turns them into stats tables. It can also run as a tray watcher that updates the stats each time the game closes.
+
+Everything runs locally. Nothing is uploaded anywhere.
+
+## Download
+
+Get **SCStats.exe** from the [latest release](../../releases/latest). You don't need to install anything.
+
+Put the exe in its own folder. Its settings, data file and spreadsheet are saved next to it.
+
+## First run
+
+1. Open `SCStats.exe`.
+2. Pick your Star Citizen `LIVE` folder, the one that holds `Game.log` and `logbackups`. You can use **Browse**, or **Auto-find** to search for it.
+   - Auto-find first checks the running game, the RSI Launcher logs and the usual install folders.
+   - Then it scans 3 folders deep, and goes deeper only if that finds nothing.
+   - It never searches Windows or other system folders.
+3. Enter your in-game handle.
+4. Press **Load**.
+
+Your folder and handle are kept in `sc_stats_config.json` next to the exe. They are never stored in the program itself.
+
+## What you get
+
+| Tab | Contents |
+|---|---|
+| Summary | Totals across all sessions |
+| Sessions | Per-session play time, deaths and events |
+| Deaths | When and how you died, and who killed you |
+| Vehicles | Ships destroyed near you |
+| Contracts | Missions accepted, completed and failed |
+| Players Met | Every player seen, the number of sessions you met them in, and the first and last time |
+| Quantum Travel | Jumps and destinations |
+| … | Plus injuries, shops and other events |
+
+**Raw Data** opens a filterable view of every logged event.
+
+Kills are not in the game's log in the current game version, so they can't be counted.
+
+## Top bar
+
+- **Zoom** goes from 50 to 300%. You can also use Ctrl + mouse wheel, Ctrl +/−, or Ctrl 0 to reset.
+- The window scales to each monitor's resolution and Windows display scaling. It opens centred on the current screen.
+- **Auto-update**: after the game closes, the tray watcher refreshes the data file. When auto-update is on, it also refreshes the spreadsheet and shows a popup.
+- **Run on Windows startup** starts the tray watcher with Windows.
+- **Save** offers two choices:
+  - *Data file + Excel* also writes `SC_Stats_<handle>.xlsx` next to the app.
+  - *Data file only* writes just the data file.
+
+## Tray watcher
+
+Opening the exe also starts a tray watcher. You'll find it under the hidden icons (^) in the taskbar. It is built to use as little CPU as possible:
+- It checks every 15 seconds whether `StarCitizen.exe` is running.
+- It runs at idle priority.
+- It processes the logs only after the game closes.
+
+Its menu has **Open SC Stats**, **Update now**, an **Auto-update** toggle and **Exit**.
+
+If SC Stats is already open, opening it again focuses and refreshes that window instead of opening a second one.
+
+## Data file
+
+`sc_stats_data.scstats` keeps every finished session, so your history survives after the game deletes old logs.
+- **Append-only:** new sessions are added to the end, and existing data is never rewritten.
+- **Compact:** sessions are stored as LZMA-compressed columns, usually a few KB in total.
+- **Kept in order:** the live `Game.log` is skipped while the game is running.
+
+## Running from source
+
+Requires Python 3.10+ on Windows and `openpyxl`.
+
+```
+pip install openpyxl
+python sc_launcher.py            # the app
+python sc_launcher.py --watch    # the tray watcher only
+python sc_launcher.py --update   # update once, then exit
+```
+
+`Run SC Stats.bat` starts the app without a console window.
+
+## Building the exe
+
+```
+pip install pyinstaller openpyxl
+"Build SCStats.exe.bat"
+```
+
+The exe is written to `dist\`. No logs, configs or data files are bundled.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `sc_launcher.py` | Exe entry point that routes `--watch`, `--update` and the GUI |
+| `sc_stats.py` | Log parsing, analysis, config, data file, spreadsheet and auto-find |
+| `sc_stats_gui.py` | The tkinter GUI |
+| `sc_watcher.py` | Tray watcher: lightweight, standard library only |
+| `sc_stats.ico` | App icon |
