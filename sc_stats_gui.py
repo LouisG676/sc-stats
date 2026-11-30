@@ -1105,7 +1105,16 @@ def run():
     except Exception:
         pass
     from sc_watcher import show_existing_window
-    if show_existing_window():  # already open: bring that window forward instead of opening a second
+    k = S._k32()
+    lock = k.CreateMutexW(None, False, "Local\\SCStatsWindow")  # one window, even if started twice at once
+    first = bool(lock) and ctypes.get_last_error() != 183
+    if not first:  # another copy owns the window (it may still be opening): bring it forward instead
+        end = time.time() + 30
+        while not show_existing_window() and time.time() < end:
+            time.sleep(0.25)
+    if not first or show_existing_window():
+        if MANAGE_WATCHER:
+            S.ensure_watcher()  # and make sure exactly one tray watcher runs
         return
     App().mainloop()
 

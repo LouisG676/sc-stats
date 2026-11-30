@@ -1071,7 +1071,10 @@ def ensure_watcher():
     from sc_watcher import FROZEN
     u, k = ctypes.windll.user32, ctypes.windll.kernel32
     u.FindWindowW.restype = k.OpenProcess.restype = ctypes.c_void_p
-    h = u.FindWindowW("SCStatsWatcherWindow", None)
+    if not watcher_running():
+        start_watcher()
+        return
+    h = u.FindWindowW("SCStatsWatcherWindow", None)  # missing while a watcher is still starting up
     if h and FROZEN:
         pid = ctypes.c_ulong()
         u.GetWindowThreadProcessId(ctypes.c_void_p(h), ctypes.byref(pid))
@@ -1086,14 +1089,13 @@ def ensure_watcher():
                 break
             k.CloseHandle(ctypes.c_void_p(m))
             time.sleep(0.1)
-    elif h:
-        return
-    start_watcher()
+        start_watcher()
 
 
 def install_autorun():
     set_auto_update(True)
-    start_watcher()  # does nothing if the tray watcher is already running
+    import threading  # does nothing if a watcher is running or starting; never blocks the window
+    threading.Thread(target=start_watcher, daemon=True).start()
 
 
 def remove_autorun():
@@ -1101,10 +1103,53 @@ def remove_autorun():
     set_auto_update(False)
 
 
-def start_watcher():
-    flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-    subprocess.Popen(watcher_cmd(), close_fds=True, cwd=APP_DIR,
-                     creationflags=flags | 0x00000040)  # IDLE_PRIORITY_CLASS
+WATCHER_MUTEX = "Local\\SCStatsWatcher"         # held by the running tray watcher
+LAUNCH_MUTEX = "Local\\SCStatsWatcherLaunch"    # held while one copy of the app is starting a watcher
+
+
+def _k32():
+    import ctypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.OpenMutexW.restype = k.CreateMutexW.restype = ctypes.c_void_p
+    k.OpenMutexW.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_wchar_p]
+    k.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    return k
+
+
+def watcher_running():
+    """True while a tray watcher holds its lock (from the moment it starts, before its tray icon shows)."""
+    k = _k32()
+    m = k.OpenMutexW(0x00100000, False, WATCHER_MUTEX)  # SYNCHRONIZE
+    if m:
+        k.CloseHandle(m)
+    return bool(m)
+
+
+def start_watcher(wait=20.0):
+    """Start the tray watcher, but only if none is running and no other copy is already starting one.
+    Returns True if this call started it."""
+    import ctypes, time
+    if watcher_running():
+        return False
+    k = _k32()
+    claim = k.CreateMutexW(None, False, LAUNCH_MUTEX)
+    if not claim or ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS: another copy is starting one
+        if claim:
+            k.CloseHandle(claim)
+        return False
+    try:
+        if watcher_running():  # it came up while we were claiming
+            return False
+        flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        subprocess.Popen(watcher_cmd(), close_fds=True, cwd=APP_DIR,
+                         creationflags=flags | 0x00000040)  # IDLE_PRIORITY_CLASS
+        end = time.time() + wait  # keep the claim until the new watcher holds its own lock
+        while time.time() < end and not watcher_running():
+            time.sleep(0.1)
+        return True
+    finally:
+        k.CloseHandle(claim)
 
 
 # ------------------------------------------------------------ auto-update --
