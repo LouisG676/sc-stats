@@ -22,7 +22,7 @@ from ctypes import wintypes
 GAME_EXE = "starcitizen.exe"
 POLL_MS = 15000
 FLUSH_DELAY_MS = 15000  # give the game time to finish writing Game.log
-VERSION = "1.0.6"  # shown in the window's bottom-right corner and the tray menu
+VERSION = "1.0.7"  # shown in the window's bottom-right corner and the tray menu
 FROZEN = getattr(sys, "frozen", False)  # running as SCStats.exe
 WEB_VIEW = True  # web view feature available (each user still switches it on; config "web_enabled" defaults to off)
 # settings live next to the program (next to the .exe when built), never inside it
@@ -190,6 +190,93 @@ _sig(u32.GetCursorPos, [ctypes.POINTER(wintypes.POINT)])
 _sig(u32.SetForegroundWindow, [wintypes.HWND])
 _sig(u32.PostMessageW, [wintypes.HWND, UINT, wintypes.WPARAM, wintypes.LPARAM])
 _sig(shell32.Shell_NotifyIconW, [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)])
+_sig(k32.SetProcessWorkingSetSize, [H, ctypes.c_size_t, ctypes.c_size_t])
+_sig(u32.DestroyIcon, [wintypes.HICON])
+
+
+# ------------------------------------------------------- staying light --
+
+class _POWER_THROTTLING(ctypes.Structure):
+    _fields_ = [("Version", wintypes.ULONG), ("ControlMask", wintypes.ULONG), ("StateMask", wintypes.ULONG)]
+
+
+def run_light():
+    """Ask Windows to treat this process as background work: idle CPU priority, efficiency mode (EcoQoS, runs
+    slowly on power-saving cores) and very low memory priority (its pages are the first to be trimmed)."""
+    me = k32.GetCurrentProcess()
+    k32.SetPriorityClass(me, IDLE_PRIORITY_CLASS)
+    try:
+        spi = k32.SetProcessInformation
+        spi.argtypes, spi.restype = [H, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD], wintypes.BOOL
+        eco = _POWER_THROTTLING(1, 0x1, 0x1)  # PROCESS_POWER_THROTTLING_EXECUTION_SPEED on
+        spi(me, 4, ctypes.byref(eco), ctypes.sizeof(eco))  # ProcessPowerThrottling (Windows 10 1709+)
+        prio = wintypes.ULONG(1)  # MEMORY_PRIORITY_VERY_LOW
+        spi(me, 0, ctypes.byref(prio), ctypes.sizeof(prio))  # ProcessMemoryPriority (Windows 8+)
+    except (AttributeError, OSError):
+        pass  # older Windows: idle priority alone
+
+
+def _launcher_handle():
+    """SCStats.exe runs as two processes: a small launcher that unpacks the program and then only waits, and this
+    one. Returns a handle to that launcher (our parent, same exe) so its idle memory can be handed back too."""
+    if not FROZEN:
+        return None
+    me = os.getpid()
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == INVALID_HANDLE:
+        return None
+    parent = None
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            if entry.th32ProcessID == me:
+                parent = entry.th32ParentProcessID
+                break
+            ok = k32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(snap)
+    if not parent:
+        return None
+    h = k32.OpenProcess(0x0100 | 0x1000, False, parent)  # PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return None
+    buf, n = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
+    f = k32.QueryFullProcessImageNameW
+    f.argtypes, f.restype = [H, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL
+    if f(h, 0, buf, ctypes.byref(n)) and os.path.normcase(buf.value) == os.path.normcase(sys.executable):
+        return h
+    k32.CloseHandle(h)  # not our launcher (e.g. started from Python): leave it alone
+    return None
+
+
+_launcher = []  # [handle] once looked up
+
+
+def release_memory():
+    """Free what Python no longer uses and hand the rest of the working set back to Windows (also the waiting
+    launcher's). Pages come back from RAM only if they're touched again; between game sessions they aren't."""
+    import gc
+    gc.collect()
+    trim = ctypes.c_size_t(-1).value
+    k32.SetProcessWorkingSetSize(k32.GetCurrentProcess(), trim, trim)
+    if not _launcher:
+        _launcher.append(_launcher_handle())
+    if _launcher[0]:
+        k32.SetProcessWorkingSetSize(_launcher[0], trim, trim)
+
+
+def set_poll_timer(hwnd, timer_id, ms, tolerance_ms):
+    """A timer Windows may delay by up to `tolerance_ms` so it wakes the CPU together with other timers."""
+    try:
+        f = u32.SetCoalescableTimer
+        f.argtypes, f.restype = [wintypes.HWND, ctypes.c_size_t, UINT, ctypes.c_void_p, wintypes.ULONG], ctypes.c_size_t
+        if f(hwnd, timer_id, ms, None, tolerance_ms):
+            return
+    except AttributeError:
+        pass
+    u32.SetTimer(hwnd, timer_id, ms, None)
 
 
 def find_game_pid():
@@ -266,6 +353,7 @@ class TrayWatcher:
         self.outside_ok = False
         self.outside_busy = False
         self.outside_at = 0.0
+        self.trim_due = True    # hand memory back to Windows at the next check (after start-up and after any work)
         self._proc = WNDPROC(self.wndproc)  # keep a reference so it isn't garbage-collected
         hinst = k32.GetModuleHandleW(None)
         wc = WNDCLASSW(lpfnWndProc=self._proc, hInstance=hinst, lpszClassName="SCStatsWatcherWindow")
@@ -279,7 +367,7 @@ class TrayWatcher:
         self.hicon = (u32.LoadImageW(None, icon_file, 1, size, size, 0x10) if icon_file else None) \
             or u32.LoadIconW(None, ctypes.c_void_p(32512))  # IDI_APPLICATION
         self.add_icon()
-        u32.SetTimer(self.hwnd, TIMER_POLL, POLL_MS, None)
+        set_poll_timer(self.hwnd, TIMER_POLL, POLL_MS, 5000)  # every 15-20 s, batched with other wake-ups
         self.check()
 
     # ---- web view (off unless ticked in the window; the server code is only loaded when it's on)
@@ -303,6 +391,7 @@ class TrayWatcher:
                     self.web_key = want
                 except Exception:
                     self.web = None  # port in use etc.; tried again on the next check
+            self.trim_due = True
         self.sync_outside(want[0] if want and self.web and cfg.get("web_outside") else None)
 
     def sync_outside(self, port):
@@ -341,6 +430,7 @@ class TrayWatcher:
                 sc_web.write_status(port=port, error=str(e))
             finally:
                 self.outside_busy = False
+                self.trim_due = True
         threading.Thread(target=work, daemon=True).start()
 
     def open_web(self):
@@ -398,6 +488,9 @@ class TrayWatcher:
             if pid:
                 self.game = (pid, k32.OpenProcess(SYNCHRONIZE, False, pid))
         self.set_tip()
+        if self.trim_due:  # something used memory since the last check: give it back
+            self.trim_due = False
+            release_memory()
 
     def after_flush(self):
         u32.KillTimer(self.hwnd, TIMER_FLUSH)
@@ -405,6 +498,7 @@ class TrayWatcher:
         self.auto = auto_update_on()
         if find_game_pid() is None:  # the game wasn't restarted straight away
             run_update()  # always records the session in the data file; auto-update adds spreadsheet + popup
+        self.trim_due = True
         self.check()
         self.set_tip()
 
@@ -431,6 +525,7 @@ class TrayWatcher:
         u32.PostMessageW(self.hwnd, WM_NULL, 0, 0)
         u32.DestroyMenu(menu)
         self.command(cmd)
+        self.trim_due = True
 
     def command(self, cmd):
         if cmd == CMD_OPEN:
@@ -455,7 +550,14 @@ class TrayWatcher:
             sc_web.close_router_port(self.outside_port)
             sc_web.write_status()
             self.outside_port = None
+        if self.game and self.game[1]:  # stop watching the game
+            k32.CloseHandle(self.game[1])
+            self.game = None
+        u32.KillTimer(self.hwnd, TIMER_POLL)
+        u32.KillTimer(self.hwnd, TIMER_FLUSH)
         shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._nid(0)))
+        if self.hicon:
+            u32.DestroyIcon(self.hicon)
         u32.DestroyWindow(self.hwnd)
 
     # ---- messages
@@ -501,7 +603,7 @@ def main():
     mutex = k32.CreateMutexW(None, False, "Local\\SCStatsWatcher")
     if not mutex or ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
         return  # another watcher is already running
-    k32.SetPriorityClass(k32.GetCurrentProcess(), IDLE_PRIORITY_CLASS)
+    run_light()
     try:  # crisp tray icon on high-DPI screens
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
