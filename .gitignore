@@ -12,9 +12,13 @@ sc_stats_web_status.json
 # build output (the exe is published as a GitHub release instead)
 dist/
 build/
+rust/target/
 *.spec
 __pycache__/
 *.pyc
 
 # local build script
 Build SCStats.exe.bat
+
+# local OpenCode memory imported from Claude Code (personal, not shared)
+AGENTS.md

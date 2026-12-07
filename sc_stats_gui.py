@@ -10,8 +10,9 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import sc_stats as S
+import sc_telemetry as T
 import sc_update as U
-from sc_watcher import WEB_VIEW  # web view on hold while False
+from sc_watcher import WEB_VIEW, find_game_pid  # web view on hold while False
 
 BG = "#0e131b"
 PANEL = "#151c28"
@@ -363,11 +364,19 @@ class App(tk.Tk):
         self.pending_refresh = False
         self.refresh_reason = None
         self.load_started_at = self.data_loaded_at = None
+        self.telemetry = None  # live aUEC client, started after build() makes the widgets
+        self.auec_baseline = None
+        self._auec_tick_id = None
+        self._auec_btn_shown = False
         if MANAGE_WATCHER:  # the tray watcher runs whenever the app is started
             threading.Thread(target=S.ensure_watcher, daemon=True).start()
         threading.Thread(target=self.wait_for_new_data, daemon=True).start()
         self.setup_style()
         self.build()
+        if MANAGE_WATCHER:  # follow the wallet balance live while Star Citizen is open
+            self.telemetry = T.LiveAuec(lambda: self.folder.get())
+            self.telemetry.start()
+            self._auec_tick_id = self.after(300, self.tick_auec)
         self.after(150, lambda: self.fit_top_bar(rect))
         if self.cfg.get("folder") and self.cfg.get("handle"):
             self.after(200, self.load)
@@ -631,6 +640,10 @@ class App(tk.Tk):
         self.ver_label = ttk.Label(footer, text=f"v{S.VERSION}", style="Version.TLabel", cursor="hand2")
         self.ver_label.pack(side="right")
         self.ver_label.bind("<Button-1>", lambda e: self.check_updates(force=True))
+        self.auec_label = ttk.Label(footer, text="", style="PanelMuted.TLabel")
+        self.auec_label.pack(side="right", padx=(px(12), px(12)))
+        self.auec_btn = ttk.Button(footer, text="Switch on telemetry",
+                                   command=self.enable_live_telemetry)  # packed by tick_auec while the feed is off
         self.web_check_id = None
         if WEB_VIEW:
             self.web_label = ttk.Label(footer, text="", style="Version.TLabel", cursor="hand2")
@@ -655,6 +668,86 @@ class App(tk.Tk):
 
     def set_status(self, text, color=MUTED):
         self.status.config(text=text, foreground=color)
+
+    # ---- live aUEC balance (the game's local telemetry feed) --
+
+    @staticmethod
+    def _set_auec_label(widget, text, color):
+        if widget is None:
+            return
+        try:
+            if widget.cget("text") == text and widget.cget("foreground") == color:
+                return
+            widget.config(text=text, foreground=color)
+        except tk.TclError:  # rebuilt by a rescale between ticks
+            pass
+
+    def tick_auec(self):
+        """Copy the telemetry thread's latest balance onto the footer chip and the Overview
+        line. Runs only while this window is open; the thread does the waiting."""
+        self._auec_tick_id = None
+        if self.telemetry is None:
+            return
+        snap = self.telemetry.snapshot()
+        status, balance = snap["status"], snap["balance"]
+        if balance is not None and self.auec_baseline is None:
+            self.auec_baseline = balance
+        delta = balance - self.auec_baseline if balance is not None and self.auec_baseline is not None else None
+        delta_text = f" ({delta:+,})" if delta else ""
+        if status == "off":
+            foot = ("aUEC live: telemetry off", MUTED)
+            line = ("Live aUEC balance: telemetry is not switched on in USER.cfg — "
+                    "use “Switch on telemetry” below, then restart Star Citizen.", MUTED)
+            show_btn = True
+        elif status == "nofolder":
+            foot, line, show_btn = ("aUEC live: —", MUTED), ("Live aUEC balance: —", MUTED), False
+        elif status == "waiting":
+            foot = ("aUEC live: waiting for Star Citizen…", MUTED)
+            line = ("Live aUEC balance: waiting for Star Citizen…", MUTED)
+            show_btn = False
+        elif balance is None:
+            foot, line, show_btn = ("aUEC live: connected…", MUTED), ("Live aUEC balance: connected…", MUTED), False
+        else:
+            color = GOOD if delta and delta > 0 else BAD if delta and delta < 0 else TEXT
+            foot = (f"aUEC live: {balance:,}{delta_text}", color)
+            since = " since SC Stats was opened" if delta_text else ""
+            line = (f"Live aUEC balance: {balance:,}{delta_text}{since}", color)
+            show_btn = False
+        self._set_auec_label(getattr(self, "auec_label", None), *foot)
+        self._set_auec_label(getattr(self, "auec_line", None), *line)
+        if show_btn != self._auec_btn_shown:
+            self._auec_btn_shown = show_btn
+            try:
+                if show_btn:
+                    self.auec_btn.pack(side="right", padx=(px(12), px(0)))
+                else:
+                    self.auec_btn.pack_forget()
+            except tk.TclError:
+                self._auec_btn_shown = False
+        self._auec_tick_id = self.after(250, self.tick_auec)
+
+    def enable_live_telemetry(self):
+        folder = self.folder.get().strip()
+        if find_game_pid():  # the game rewrites USER.cfg as it closes, which would undo the edit
+            messagebox.showinfo("Close Star Citizen first",
+                                "Star Citizen is running. Close it, then press “Switch on telemetry” again.",
+                                parent=self)
+            return
+        done, failed = T.enable_telemetry(folder)
+        if done:
+            messagebox.showinfo("Telemetry switched on",
+                                "SC Stats added the lines that make Star Citizen serve its local telemetry "
+                                "feed to USER.cfg (your old file was backed up next to it as "
+                                "USER.cfg.before-scstats-…).\n\n"
+                                "Restart Star Citizen: its live aUEC balance will then show in SC Stats "
+                                "while the game is open.", parent=self)
+        elif failed:
+            messagebox.showerror("Couldn't switch telemetry on",
+                                 f"Couldn't update:\n{T.user_cfg_path(folder)}\n\n"
+                                 "Check the folder in the top bar, or add these lines to USER.cfg by hand:\n"
+                                 + "\n".join(T.TELEMETRY_LINES[1:]), parent=self)
+        else:
+            self.set_status("✔ Telemetry is already switched on in USER.cfg", GOOD)
 
     # ---- actions
     def browse(self):
@@ -982,6 +1075,11 @@ class App(tk.Tk):
     def close(self):
         if self.poll_id:
             self.after_cancel(self.poll_id)
+        if self._auec_tick_id:
+            self.after_cancel(self._auec_tick_id)
+            self._auec_tick_id = None
+        if self.telemetry:
+            self.telemetry.stop()
         self.destroy()
 
     def finish_load(self, data, n, created=None):
@@ -1027,7 +1125,9 @@ class App(tk.Tk):
         ttk.Label(f, text=f"{self.n_files} logs · {t['hours']:.1f} hours · times shown in your local time",
                   style="Muted.TLabel").pack(anchor="w")
         ttk.Label(f, text=S.scope_text(self.data), foreground=ACCENT if self.data.get("since") else MUTED,
-                  background=BG).pack(anchor="w", pady=(px(2), px(10)))
+                  background=BG).pack(anchor="w", pady=(px(2), px(2)))
+        self.auec_line = ttk.Label(f, text="", style="Muted.TLabel")  # live balance, filled by tick_auec
+        self.auec_line.pack(anchor="w", pady=(px(0), px(10)))
 
         grid = ttk.Frame(f, style="Bg.TFrame")
         grid.pack(fill="x")

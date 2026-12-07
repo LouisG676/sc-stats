@@ -61,12 +61,19 @@ The **aUEC** tab totals your money per wipe. **aUEC Log** lists every money even
 
 ![aUEC tab: one row per wipe](docs/images/auec.png)
 
-The game doesn't write mission payouts or your wallet balance to the log, so these are totals of logged events, not your balance.
+The game doesn't write mission payouts or your wallet balance to the log, so these are totals of logged events, not your balance. (The live balance below comes from the game's telemetry feed instead.)
 
 Wipes aren't in the logs either, so you set them in the **Wipe date** box in the top bar. It starts at the last wipe, **2026-05-13**.
 - With **Wipe date** ticked, **all stats restart at the latest wipe date**: Overview, Sessions, Daily, Deaths, Ships, Contracts, Quantum Travel, Shopping, Cargo and Raw Data. The exceptions are **Players Met**, **aUEC** and **aUEC Log**, which cover all time; the aUEC tab compares wipes. Every tab shows which range it covers, either "since wipe …" or "all time", and the Overview spells it out.
 - Enter several dates separated by commas, such as `2026-05-13, 2026-12-01`, to get one row per wipe. The latest date counts as the current wipe.
 - Press Enter in the box to apply. Untick **Wipe date** for all-time totals.
+
+### Live aUEC balance
+
+If the game's telemetry feed is switched on, SC Stats shows your true wallet balance live in the bottom bar (and on the Overview) while Star Citizen is open, with the change since SC Stats was opened. Unlike the aUEC tab above, this includes mission payouts, which never appear in Game.log.
+
+- If the feed is off, a **Switch on telemetry** button appears next to the balance. Pressing it (with the game closed) adds the feed lines to `USER.cfg`, backing the old file up as `USER.cfg.before-scstats-…` first. Restart Star Citizen to take effect.
+- Only the balance is read. The connection is to the game on your own PC (`127.0.0.1:50051`) and nothing leaves the machine. It works only while the SC Stats window is open.
 
 **Raw Data** opens a filterable view of every logged event.
 
@@ -175,5 +182,16 @@ The exe is written to `dist\`. No logs, configs or data files are bundled.
 | `sc_update.py` | Checks GitHub releases and installs updates |
 | `sc_watcher.py` | Tray watcher: lightweight, standard library only |
 | `sc_web.py` | Web view: builds the page, serves it, and opens the router port for outside access |
+| `sc_telemetry.py` | Live aUEC balance from the game's local telemetry feed (standard library only) |
 | `docs/images/` | README screenshots |
 | `sc_stats.ico` | App icon |
+| `rust/` | Separate native Rust build of the app (see `rust/README.md`) |
+
+## Rust build (separate app)
+
+`rust/` is a second, native implementation of SC Stats (`SCStatsRust.exe`) — use
+either app, or both. It shares the same config and compact data file, has the same
+stats tabs plus a **Live** tab fed by the game's telemetry (balance, vitals, ship,
+weapons, events), and a tray watcher. It is lighter (no Python interpreter) but
+newer: the web view and self-update are still Python-only. See
+[`rust/README.md`](rust/README.md) for building it.
