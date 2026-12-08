@@ -185,13 +185,14 @@ The exe is written to `dist\`. No logs, configs or data files are bundled.
 | `sc_telemetry.py` | Live aUEC balance from the game's local telemetry feed (standard library only) |
 | `docs/images/` | README screenshots |
 | `sc_stats.ico` | App icon |
-| `rust/` | Separate native Rust build of the app (see `rust/README.md`) |
+| `rust/` | Combined native Rust build of the app (see `rust/README.md`) |
 
-## Rust build (separate app)
+## Rust build (one combined exe)
 
-`rust/` is a second, native implementation of SC Stats (`SCStatsRust.exe`) — use
-either app, or both. It shares the same config and compact data file, has the same
-stats tabs plus a **Live** tab fed by the game's telemetry (balance, vitals, ship,
-weapons, events), and a tray watcher. It is lighter (no Python interpreter) but
-newer: the web view and self-update are still Python-only. See
+`rust/` builds the combined `SCStats.exe`: the performance-critical parts
+(parsing, telemetry, watcher, web server, updater) are native Rust, with every
+feature from this Python app — same tabs plus the **Live** telemetry tab, web
+view, self-update, tray popup, and the same config/data files. It is lighter (no
+Python interpreter, ~8 MB, parallel log parsing) and its UI mirrors this app.
+The Python sources remain in the repo as the other implementation. See
 [`rust/README.md`](rust/README.md) for building it.

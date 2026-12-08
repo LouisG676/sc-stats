@@ -405,7 +405,7 @@ pub fn append_datafile(sessions: &[Session], path: &Path, game_running: bool) ->
         .into_iter().filter(|x| !stored.contains(&session_key(x))).collect();
     if !new_sessions.is_empty() {
         let record_obj = json!({
-            "app": concat!("SCStatsRust ", env!("CARGO_PKG_VERSION")),
+            "app": concat!("SC Stats ", env!("CARGO_PKG_VERSION")),
             "saved": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             "sessions": new_sessions.iter().map(|x| encode_session(x)).collect::<Vec<_>>(),
         });

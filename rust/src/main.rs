@@ -14,40 +14,115 @@ mod gui;
 mod parser;
 mod platform;
 mod telemetry;
+mod update;
 mod watcher;
+mod web;
 mod xlsx;
 
 fn run_update() -> i32 {
     let cfg = config::load_config();
-    let folder = std::path::PathBuf::from(config::get_str(&cfg, "folder"));
-    let handle = config::get_str(&cfg, "handle");
-    let (sessions, history, n) = match datafile::load_sessions(&folder, &cfg) {
-        Ok(v) => v,
+    if config::get_str(&cfg, "folder").is_empty() || config::get_str(&cfg, "handle").is_empty() {
+        return 0;
+    }
+    let auto = config::get_bool(&cfg, "auto_update");
+    match run_update_inner(&cfg, auto) {
+        Ok(()) => 0,
         Err(e) => {
             eprintln!("{e}");
-            return 1;
-        }
-    };
-    let mut all = sessions.clone();
-    all.extend(history.iter().cloned());
-    let data = analyse::analyse(&all, &handle, &analyse::wipe_resets(&cfg));
-    let dpath = config::data_file_path(&cfg);
-    let game_running = platform::find_game_pid().is_some();
-    match datafile::append_datafile(&sessions, &dpath, game_running) {
-        Ok(added) => println!("data file: +{added} session(s) -> {}", dpath.display()),
-        Err(e) => {
-            eprintln!("data file: {e}");
-            return 1;
+            if auto {
+                crate::platform::popup("SC Stats - error", &format!("Couldn't update your stats:\n{e}"));
+            }
+            1
         }
     }
-    if config::get_str(&cfg, "output_format") != "data" {
-        let out = config::spreadsheet_path(&cfg);
+}
+
+fn run_update_inner(cfg: &config::Cfg, auto: bool) -> Result<(), String> {
+    let folder = std::path::PathBuf::from(config::get_str(cfg, "folder"));
+    let handle = config::get_str(cfg, "handle");
+    let (sessions, history, n) = datafile::load_sessions(&folder, cfg)?;
+    let mut all = sessions.clone();
+    all.extend(history.iter().cloned());
+    let data = analyse::analyse(&all, &handle, &analyse::wipe_resets(cfg));
+    let dpath = config::data_file_path(cfg);
+    let game_running = platform::find_game_pid().is_some();
+    let added = datafile::append_datafile(&sessions, &dpath, game_running)?;
+    println!("data file: +{added} session(s) -> {}", dpath.display());
+    let mut outs = vec![dpath];
+    if config::get_str(cfg, "output_format") != "data" {
+        let out = config::spreadsheet_path(cfg);
         match save_with_fallback(&data, &handle, &out, n) {
-            Ok(p) => println!("spreadsheet: {}", p.display()),
+            Ok(p) => {
+                println!("spreadsheet: {}", p.display());
+                outs.push(p);
+            }
             Err(e) => eprintln!("spreadsheet: {e}"),
         }
     }
-    0
+    if config::get_bool(cfg, "web_enabled") {
+        web::write_page(&data, &handle, n);
+    }
+    // An open window refreshes itself (same named event the Python app uses).
+    platform::signal_event("Local\\SCStatsNewData");
+    if auto {
+        let text = summary_text(&data, n, &outs, added);
+        if platform::ask_yes_no("SC Stats updated", &format!("{text}\n\nOpen SC Stats now?")) {
+            platform::spawn_detached_flags(&[], 0x8);
+        }
+    }
+    offer_app_update(cfg);
+    Ok(())
+}
+
+fn size_text(path: &std::path::Path) -> String {
+    match std::fs::metadata(path) {
+        Ok(m) => {
+            let b = m.len();
+            if b < 1048576 {
+                format!(" ({:.0} KB)", b as f64 / 1024.0)
+            } else {
+                format!(" ({:.1} MB)", b as f64 / 1048576.0)
+            }
+        }
+        Err(_) => String::new(),
+    }
+}
+
+fn summary_text(data: &analyse::Data, n_files: usize, outs: &[std::path::PathBuf], added: usize) -> String {
+    let new = format!("\n{added} new session{} added to the data file.", if added == 1 { "" } else { "s" });
+    let saved = outs.iter()
+        .map(|o| format!("{}{}", o.display(), size_text(o)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("Read {n_files} log file(s).\n\nHours: {:.1}   Sessions: {}\nDeaths: {}   Ships lost: {}\nContracts completed: {}\n{new}\nSaved:\n{saved}",
+        data.tot_f("hours"), data.tot_i("sessions"), data.tot_i("deaths"),
+        data.tot_i("ships_lost"), data.tot_i("contracts_complete"))
+}
+
+/// After the logs are processed: offer a newer release from GitHub (at most once a
+/// day). An open window does its own check, so this only runs when none is open.
+fn offer_app_update(cfg: &config::Cfg) {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    if platform::mutex_exists("Local\\SCStatsRustWindow") {
+        return;
+    }
+    let mut cfg2 = cfg.clone();
+    let Some(rel) = update::check(&mut cfg2, false) else { return };
+    let _ = config::save_config(&cfg2);
+    let yes = platform::ask_yes_no("SC Stats update",
+        &format!("SC Stats {} is available (you have v{}).\n\nDownload and install it now? SC Stats opens when it's done.",
+                 rel.tag, env!("CARGO_PKG_VERSION")));
+    if yes {
+        match update::download(&rel, |_| {}) {
+            Ok(path) => {
+                update::apply_update(&path);
+                std::process::exit(0);
+            }
+            Err(e) => platform::popup("SC Stats - update failed", &format!("Couldn't download the update:\n{e}")),
+        }
+    }
 }
 
 fn save_with_fallback(data: &analyse::Data, handle: &str, out: &std::path::Path, n: usize) -> Result<std::path::PathBuf, String> {
@@ -119,6 +194,19 @@ fn main() {
             st.status, st.balance, st.frames, st.player_name, st.ship_class, st.ship_health,
             st.location_path.join(" › "));
         0
+    } else if args.iter().any(|a| a == "--check-update") {
+        match update::latest_release() {
+            Some(rel) => {
+                println!("latest {} (current v{}) newer={} exe_url={:?} size={} digest={:?}",
+                    rel.tag, env!("CARGO_PKG_VERSION"), update::is_newer(&rel.tag),
+                    rel.exe_url, rel.size, rel.digest);
+                0
+            }
+            None => {
+                println!("could not reach GitHub");
+                1
+            }
+        }
     } else if args.iter().any(|a| a == "--dump") {
         let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
         // args[0] is the exe; --dump consumes the next two positionals.

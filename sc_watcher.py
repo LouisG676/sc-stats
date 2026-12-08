@@ -22,7 +22,7 @@ from ctypes import wintypes
 GAME_EXE = "starcitizen.exe"
 POLL_MS = 15000
 FLUSH_DELAY_MS = 15000  # give the game time to finish writing Game.log
-VERSION = "1.0.8"  # shown in the window's bottom-right corner and the tray menu
+VERSION = "1.0.9"  # shown in the window's bottom-right corner and the tray menu
 FROZEN = getattr(sys, "frozen", False)  # running as SCStats.exe
 WEB_VIEW = True  # web view feature available (each user still switches it on; config "web_enabled" defaults to off)
 # settings live next to the program (next to the .exe when built), never inside it

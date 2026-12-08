@@ -1,13 +1,13 @@
 [package]
 name = "sc_stats_rust"
-version = "0.1.0"
+version = "1.0.9"
 edition = "2021"
 description = "SC Stats (Rust) - separate native build of the Star Citizen stats app"
 license = "MIT"
 publish = false
 
 [[bin]]
-name = "SCStatsRust"
+name = "SCStats"
 path = "src/main.rs"
 
 [dependencies]
@@ -21,6 +21,7 @@ regex = "1"
 lzma-sys = "0.1"
 rust_xlsxwriter = "0.8"
 raw-window-handle = "0.6"
+sha2 = "0.10"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

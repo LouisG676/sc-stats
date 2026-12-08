@@ -44,6 +44,9 @@ fn txt(s: impl Into<String>, size: f32, color: Color32) -> RichText {
 
 enum LoadMsg {
     Progress(usize, usize),
+    UpdateChecked { fetched: bool, release: Option<crate::update::Release> },
+    UpdateProgress(f32),
+    UpdateDownloaded(Result<PathBuf, String>),
     Loaded {
         data: Data,
         sessions: Arc<Vec<Session>>,
@@ -86,7 +89,19 @@ struct App {
     live: SharedState,
     _live_client: Option<LiveClient>,
     live_baseline: Option<i64>,
-    last_live_sig: (u64, String, Option<i64>),
+    ctx: egui::Context,
+    last_live_sig: (String, Option<i64>),
+    tab_state: Arc<std::sync::atomic::AtomicU8>,
+    live_history: Vec<(chrono::NaiveDateTime, i64)>,
+    last_saved_balance: Option<i64>,
+    last_live_save: Option<std::time::Instant>,
+    selections: HashMap<String, Vec<usize>>,
+    anchors: HashMap<String, usize>,
+    pending_refresh: Arc<std::sync::atomic::AtomicBool>,
+    update_offer: Option<crate::update::Release>,
+    update_downloading: bool,
+    update_progress: f32,
+    update_forced: bool,
     pending_initial_load: bool,
     pending_autofind: bool,
     frames_seen: u32,
@@ -191,15 +206,50 @@ impl App {
         let folder_shared = Arc::new(Mutex::new(folder.clone()));
         let supplier_folder = folder_shared.clone();
         let egui_ctx = cc.egui_ctx.clone();
-        let (live, live_client) = LiveClient::start_with_wake(
-            move || supplier_folder.lock().unwrap().clone(),
-            move || egui_ctx.request_repaint(),
-        );
+        let tab_state = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let live_state_pre: SharedState = Arc::new(Mutex::new(LiveState::default()));
+        let (live, live_client) = {
+            let tab_state2 = tab_state.clone();
+            let live_for_wake = live_state_pre.clone();
+            let gate = Arc::new(Mutex::new((String::new(), None::<i64>, std::time::Instant::now() - std::time::Duration::from_millis(1000))));
+            LiveClient::start_with_wake_in(
+                live_state_pre.clone(),
+                move || supplier_folder.lock().unwrap().clone(),
+                move || {
+                    // Repaint only when something on screen would actually change:
+                    // the balance/status changed, or we are on the Live tab (gauges
+                    // tick at 4Hz there). Telemetry messages arrive ~17x/second while
+                    // the game runs; most carry no visible change on other tabs.
+                    let (status, balance) = {
+                        let st = live_for_wake.lock().unwrap();
+                        (st.status.clone(), st.balance)
+                    };
+                    let live_tab = tab_state2.load(std::sync::atomic::Ordering::SeqCst) == 1;
+                    let mut g = gate.lock().unwrap();
+                    let changed = g.0 != status || g.1 != balance;
+                    if changed || (live_tab && g.2.elapsed() >= std::time::Duration::from_millis(250)) {
+                        g.0 = status;
+                        g.1 = balance;
+                        g.2 = std::time::Instant::now();
+                        drop(g);
+                        egui_ctx.request_repaint();
+                    }
+                },
+            )
+        };
+        if !crate::platform::mutex_exists("Local\\SCStatsRustWatcher") {
+            crate::platform::spawn_detached(&["--watch"]);
+        }
+        let pending_refresh = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        spawn_event_waiter(cc.egui_ctx.clone(), pending_refresh.clone());
 
         let handle = config::get_str(&cfg, "handle");
         let pending_initial_load = !folder.is_empty() && !handle.is_empty()
             && crate::parser::is_live_folder(std::path::Path::new(&folder));
         let pending_autofind = folder.is_empty() || !crate::parser::is_live_folder(std::path::Path::new(&folder));
+        let live_history = load_live_history();
+        let last_saved_balance = live_history.last().map(|(_, b)| *b);
+        let app_ctx = cc.egui_ctx.clone();
         let mut app = App {
             startup: startup_file().is_file(),
             cfg,
@@ -232,7 +282,19 @@ impl App {
             live,
             _live_client: Some(live_client),
             live_baseline: None,
-            last_live_sig: (0, "waiting".into(), None),
+            ctx: app_ctx,
+            last_live_sig: ("waiting".into(), None),
+            tab_state: tab_state.clone(),
+            live_history,
+            last_saved_balance,
+            last_live_save: None,
+            selections: HashMap::new(),
+            anchors: HashMap::new(),
+            pending_refresh: pending_refresh.clone(),
+            update_offer: None,
+            update_downloading: false,
+            update_progress: 0.0,
+            update_forced: false,
             pending_initial_load,
             pending_autofind,
             frames_seen: 0,
@@ -403,7 +465,10 @@ impl App {
                     self.set_status(format!("Reading log {i} of {n}…"), None);
                 }
                 Ok(LoadMsg::Loaded { data, sessions, n_files, history, handle }) => {
-                            self.data = Some(data);
+                            if self.web_on {
+                        crate::web::write_page(&data, &handle, n_files);
+                    }
+                    self.data = Some(data);
                     self.sessions = Some(sessions);
                     self.n_files = n_files;
                     self.history_sessions = history;
@@ -416,6 +481,43 @@ impl App {
                     done = true;
                     let extra = if history > 0 { format!(" + {history} saved session{}", if history == 1 { "" } else { "s" }) } else { String::new() };
                     self.set_status(format!("✔ {n_files} logs{extra} loaded · {}", chrono::Local::now().format("%H:%M")), Some(true));
+                    self.selections.clear();
+                    self.anchors.clear();
+                    self.do_update_check(false);
+                }
+                Ok(LoadMsg::UpdateChecked { fetched, release }) => {
+                    let forced = self.update_forced;
+                    self.update_forced = false;
+                    if fetched {
+                        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+                        self.cfg.insert("last_update_check".into(), serde_json::json!(today));
+                        let _ = config::save_config(&self.cfg);
+                    }
+                    if let Some(rel) = release {
+                        self.update_offer = Some(rel);
+                    } else if fetched && forced {
+                        self.set_status("✔ You're up to date.", Some(true));
+                    }
+                    done = true;
+                }
+                Ok(LoadMsg::UpdateProgress(p)) => {
+                    self.update_progress = p;
+                }
+                Ok(LoadMsg::UpdateDownloaded(result)) => {
+                    self.update_downloading = false;
+                    done = true;
+                    match result {
+                        Ok(path) => {
+                            self.update_offer = None;
+                            self.set_status("Installing update… restarting", Some(true));
+                            crate::update::apply_update(&path);
+                            std::process::exit(0);
+                        }
+                        Err(e) => {
+                            self.update_offer = None;
+                            self.set_status(format!("Update failed: {e}"), Some(false));
+                        }
+                    }
                 }
                 Ok(LoadMsg::Found(Some(path))) => {
                     self.folder = path.to_string_lossy().to_string();
@@ -469,7 +571,7 @@ impl App {
 
     fn toggle_web(&mut self) {
         if self.web_on && config::get_str(&self.cfg, "web_token").is_empty() {
-            self.cfg.insert("web_token".into(), serde_json::json!(make_token()));
+            self.cfg.insert("web_token".into(), serde_json::json!(crate::web::new_token()));
         }
         self.cfg.insert("web_enabled".into(), serde_json::json!(self.web_on));
         let _ = config::save_config(&self.cfg);
@@ -481,24 +583,19 @@ impl App {
     }
 
     /// Centre the window on the monitor the mouse is on (the Python app does the same),
-    /// sized to that monitor's work area.
+    /// sized to that monitor's work area - but never on a display with a fullscreen
+    /// app covering it (e.g. the game); those open on a free display instead.
     fn position_on_cursor_monitor(&self, ctx: &egui::Context, frame: &eframe::Frame, request_size: bool) {
-        use windows::Win32::Foundation::{HWND, POINT};
+        use windows::Win32::Foundation::HWND;
         use raw_window_handle::HasWindowHandle;
-        use windows::Win32::Graphics::Gdi::{
-            GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-        };
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
         use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-        use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
+        use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
         let Ok(handle) = frame.window_handle() else { return };
         let raw_window_handle::RawWindowHandle::Win32(win32) = handle.as_raw() else { return };
         let hwnd = HWND(win32.hwnd.get() as *mut core::ffi::c_void);
         unsafe {
-            let mut pt = POINT::default();
-            if GetCursorPos(&mut pt).is_err() {
-                return;
-            }
-            let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let mon = crate::platform::pick_open_monitor();
             let mut info: MONITORINFO = std::mem::zeroed();
             info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
             if !GetMonitorInfoW(mon, &mut info).as_bool() {
@@ -523,6 +620,149 @@ impl App {
             }
             let _ = SetWindowPos(hwnd, None, x, y, w as i32, h as i32, SWP_NOZORDER | SWP_NOACTIVATE);
         }
+    }
+
+    fn do_update_check(&mut self, force: bool) {
+        if self.load_rx.is_some() {
+            if force {
+                self.set_status("Still working — try again in a moment.", Some(false));
+            }
+            return;
+        }
+        if !force {
+            if !config::get_bool(&self.cfg, "check_updates") {
+                return;
+            }
+            let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+            if config::get_str(&self.cfg, "last_update_check") == today {
+                return;
+            }
+        }
+        self.update_forced = force;
+        if force {
+            self.set_status("Checking for updates…", None);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.load_rx = Some(rx);
+        let ctx2 = self.ctx.clone();
+        std::thread::spawn(move || {
+            let rel = crate::update::latest_release();
+            let fetched = rel.is_some();
+            let newer = rel.filter(|r| crate::update::is_newer(&r.tag) && r.exe_url.is_some());
+            let _ = tx.send(LoadMsg::UpdateChecked { fetched, release: newer });
+            ctx2.request_repaint();
+        });
+    }
+
+    fn start_update_download(&mut self) {
+        let Some(rel) = self.update_offer.clone() else { return };
+        if self.load_rx.is_some() {
+            return;
+        }
+        self.update_downloading = true;
+        self.update_progress = 0.0;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.load_rx = Some(rx);
+        let ctx2 = self.ctx.clone();
+        std::thread::spawn(move || {
+            let tx2 = tx.clone();
+            let ctx3 = ctx2.clone();
+            let result = crate::update::download(&rel, move |p| {
+                let _ = tx2.send(LoadMsg::UpdateProgress(p));
+                ctx3.request_repaint();
+            });
+            let _ = tx.send(LoadMsg::UpdateDownloaded(result));
+            ctx2.request_repaint();
+        });
+    }
+
+    fn update_dialog(&mut self, ctx: &egui::Context) {
+        if self.update_offer.is_none() && !self.update_downloading {
+            return;
+        }
+        let rel = self.update_offer.clone();
+        egui::Window::new("SC Stats update")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                if self.update_downloading {
+                    ui.label(txt("Downloading update…", 14.0, TEXT));
+                    ui.add(egui::ProgressBar::new(self.update_progress).desired_width(280.0).animate(true));
+                    return;
+                }
+                if let Some(rel) = &rel {
+                    ui.label(txt(format!("SC Stats {} is available (you have v{}).", rel.tag, env!("CARGO_PKG_VERSION")), 14.0, TEXT));
+                    if !rel.notes.trim().is_empty() {
+                        egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                            ui.label(txt(rel.notes.clone(), 13.0, MUTED));
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        if crate::update::can_self_update() {
+                            if ui.button(sb("Download and install", 14.0, TEXT)).clicked() {
+                                self.start_update_download();
+                            }
+                        } else if ui.button("Open download page").clicked() {
+                            crate::platform::open_url(&rel.page);
+                            self.update_offer = None;
+                        }
+                        if ui.button("Later").clicked() {
+                            self.update_offer = None;
+                        }
+                    });
+                }
+            });
+    }
+
+    fn live_points(&self, latest: Option<i64>) -> Vec<(chrono::NaiveDateTime, i64)> {
+        let mut pts = self.live_history.clone();
+        if let Some(b) = latest {
+            let dup = pts.last().map(|(_, pb)| *pb == b).unwrap_or(false);
+            if !dup {
+                pts.push((chrono::Local::now().naive_local(), b));
+            }
+        }
+        pts
+    }
+
+    /// (delta, label) of the live balance since the current wipe (or since the first
+    /// saved live reading when no saved reading falls in this wipe yet).
+    fn live_wipe_delta(&self, latest: i64) -> Option<(i64, String)> {
+        let pts = self.live_points(Some(latest));
+        if pts.len() < 2 {
+            return None;
+        }
+        let resets = self.current_resets();
+        if let Some((ws, _)) = resets.last() {
+            let ws = ws.and_hms_opt(0, 0, 0).unwrap();
+            if let Some((_, b)) = pts.iter().find(|(t, _)| *t >= ws) {
+                return Some((latest - b, format!("since wipe {}", ws.date())));
+            }
+        }
+        pts.first().map(|(t, b)| (latest - b, format!("since first live reading {}", t.date())))
+    }
+
+    fn live_for_period(
+        &self,
+        start: Option<chrono::NaiveDateTime>,
+        end: Option<chrono::NaiveDateTime>,
+        latest: Option<i64>,
+    ) -> (Option<i64>, Option<i64>) {
+        let pts = self.live_points(latest);
+        let in_period: Vec<&(chrono::NaiveDateTime, i64)> = pts.iter()
+            .filter(|(t, _)| start.map(|s| *t >= s).unwrap_or(true) && end.map(|e| *t < e).unwrap_or(true))
+            .collect();
+        let Some(last_bal) = in_period.last().map(|(_, b)| *b) else { return (None, None) };
+        let pre: Option<&(chrono::NaiveDateTime, i64)> = pts.iter()
+            .filter(|(t, _)| start.map(|s| *t < s).unwrap_or(false))
+            .last();
+        let net = match pre {
+            Some((_, bb)) => Some(last_bal - *bb),
+            None if in_period.len() >= 2 => Some(last_bal - in_period[0].1),
+            None => None,
+        };
+        (Some(last_bal), net)
     }
 
     fn live_snapshot(&self) -> LiveState {
@@ -557,58 +797,80 @@ fn set_run_on_startup(on: bool) {
     }
 }
 
-fn make_token() -> String {
-    // 12 random-ish characters from the clock (std-only PRNG seed).
-    let mut seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0x1234_5678)
-        ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9);
-    const CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
-    let mut out = String::new();
-    for _ in 0..12 {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        out.push(CHARS[(seed % CHARS.len() as u64) as usize] as char);
-    }
-    out
+fn spawn_event_waiter(ctx: egui::Context, pending: Arc<std::sync::atomic::AtomicBool>) {
+    std::thread::spawn(move || unsafe {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Threading::{CreateEventW, WaitForMultipleObjects};
+        let mk = |name: &str| -> HANDLE {
+            let w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            CreateEventW(None, false, false, windows::core::PCWSTR(w.as_ptr())).unwrap_or_default()
+        };
+        let h1 = mk("Local\\SCStatsNewData");
+        let h2 = mk("Local\\SCStatsShow");
+        if h1.is_invalid() && h2.is_invalid() {
+            return;
+        }
+        let handles = [h1, h2];
+        loop {
+            let r = WaitForMultipleObjects(&handles, false, u32::MAX);
+            if r.0 == 0 {
+                pending.store(true, std::sync::atomic::Ordering::SeqCst);
+                ctx.request_repaint();
+            } else if r.0 == 1 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.request_repaint();
+            } else {
+                break;
+            }
+        }
+    });
 }
 
-fn lan_ip() -> String {
-    let sock = std::net::UdpSocket::bind("0.0.0.0:0");
-    if let Ok(s) = sock {
-        if s.connect("8.8.8.8:80").is_ok() {
-            if let Ok(addr) = s.local_addr() {
-                let ip = addr.ip().to_string();
-                if !ip.starts_with("127.") {
-                    return ip;
+fn live_history_path() -> PathBuf {
+    config::app_dir().join("sc_live_balance.jsonl")
+}
+
+fn load_live_history() -> Vec<(chrono::NaiveDateTime, i64)> {
+    let mut out = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(live_history_path()) {
+        for line in text.lines() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                let ts = v.get("ts").and_then(|t| t.as_str())
+                    .and_then(|t| chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S").ok());
+                let bal = v.get("balance").and_then(|b| b.as_i64());
+                if let (Some(ts), Some(bal)) = (ts, bal) {
+                    out.push((ts, bal));
                 }
             }
         }
     }
-    "127.0.0.1".into()
+    out.sort_by_key(|(t, _)| *t);
+    out
 }
 
-fn web_port(cfg: &Cfg) -> u32 {
-    let p = cfg.get("web_port").and_then(|v| v.as_u64()).unwrap_or(8765);
-    if (1..=65535).contains(&p) { p as u32 } else { 8765 }
+fn append_live_reading(ts: chrono::NaiveDateTime, balance: i64) {
+    use std::io::Write;
+    let line = format!("{{\"ts\":\"{}\",\"balance\":{}}}\n", ts.format("%Y-%m-%dT%H:%M:%S"), balance);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(live_history_path()) {
+        let _ = f.write_all(line.as_bytes());
+    }
 }
 
-fn web_home_link(cfg: &Cfg) -> String {
-    format!("http://{}:{}/{}/", lan_ip(), web_port(cfg), config::get_str(cfg, "web_token"))
-}
-
-/** (link, problem) for outside access, from the watcher's status file - same as Python. */
-fn web_outside_link(cfg: &Cfg) -> (Option<String>, Option<String>) {
-    let path = config::app_dir().join("sc_stats_web_status.json");
-    let Ok(text) = std::fs::read_to_string(&path) else { return (None, None) };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return (None, None) };
-    if v.get("port").and_then(|x| x.as_u64()) != Some(web_port(cfg) as u64) {
+fn period_bounds(
+    resets: &[(chrono::NaiveDate, String)],
+    row_idx: usize,
+) -> (Option<chrono::NaiveDateTime>, Option<chrono::NaiveDateTime>) {
+    if resets.is_empty() {
         return (None, None);
     }
-    if let Some(ip) = v.get("public_ip").and_then(|x| x.as_str()) {
-        return (Some(format!("http://{}:{}/{}/", ip, web_port(cfg), config::get_str(cfg, "web_token"))), None);
-    }
-    (None, v.get("error").and_then(|x| x.as_str()).map(|s| s.to_string()))
+    let idx = row_idx as i32 - 1;
+    let start = if idx < 0 { None } else { Some(resets[idx as usize].0.and_hms_opt(0, 0, 0).unwrap()) };
+    let end = if idx + 1 < resets.len() as i32 {
+        Some(resets[(idx + 1) as usize].0.and_hms_opt(0, 0, 0).unwrap())
+    } else {
+        None
+    };
+    (start, end)
 }
 
 impl eframe::App for App {
@@ -641,11 +903,30 @@ impl eframe::App for App {
             self.pending_autofind = false;
             self.do_find();
         }
+        self.tab_state.store(if self.tab == TAB_LIVE { 1 } else { 0 }, std::sync::atomic::Ordering::SeqCst);
         self.poll_messages();
+        if self.pending_refresh.swap(false, std::sync::atomic::Ordering::SeqCst) && !self.loading && self.data.is_some() {
+            self.do_load();
+        }
         *self.folder_shared.lock().unwrap() = self.folder.clone();
         let mut st = self.live_snapshot();
         if st.balance.is_some() && self.live_baseline.is_none() {
             self.live_baseline = st.balance;
+        }
+        // Persist live balance readings (append-only, next to the app) so the live
+        // net aUEC survives restarts and game closes. Saved on change, at most every 5s.
+        if let Some(b) = st.balance {
+            let due = match self.last_live_save {
+                None => self.last_saved_balance != Some(b),
+                Some(t) => t.elapsed() >= Duration::from_secs(5) && self.last_saved_balance != Some(b),
+            };
+            if due {
+                let now = chrono::Local::now().naive_local();
+                append_live_reading(now, b);
+                self.live_history.push((now, b));
+                self.last_saved_balance = Some(b);
+                self.last_live_save = Some(std::time::Instant::now());
+            }
         }
 
         let header_frame = egui::Frame::default().fill(PANEL)
@@ -661,11 +942,12 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ctx, |ui| {
             self.central(ui, &mut st);
         });
+        self.update_dialog(ctx);
         // Repaint policy: egui repaints on input by itself, so idle only needs a slow
         // poll (1s) to notice background results; while loading or live telemetry is
         // changing, poll at 4fps. (An unconditional 250ms repaint cost more idle CPU
         // than the whole Python app: measured 3.6s vs 0.75s over 10 idle minutes.)
-        let sig = (st.frames, st.status.clone(), st.balance);
+        let sig = (st.status.clone(), st.balance);
         let changed = sig != self.last_live_sig;
         self.last_live_sig = sig;
         if self.loading || self.finding || changed {
@@ -673,7 +955,7 @@ impl eframe::App for App {
         } else {
             // Idle: the telemetry thread wakes us via request_repaint on any change;
             // this slow poll is just a safety net (and for load-completion races).
-            ctx.request_repaint_after(Duration::from_millis(5000));
+            ctx.request_repaint_after(Duration::from_millis(60000));
         }
     }
 }
@@ -803,20 +1085,19 @@ impl App {
         let (chip, chip_color) = live_chip_text(self, st);
         ui.horizontal(|ui| {
             if self.web_on {
-                let link = web_home_link(&self.cfg);
+                let link = crate::web::links(&self.cfg).into_iter().next().unwrap_or_default();
                 let resp = ui.label(txt(format!("Web view (home Wi-Fi): {link}  (click to copy)"), 11.0, MUTED))
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 if resp.clicked() {
-                    ui.ctx().copy_text(link);
+                    ui.ctx().copy_text(link.clone());
                     self.set_status("✔ Home Wi-Fi web view link copied", Some(true));
                 }
                 let open = ui.label(txt("Open", 11.0, ACCENT)).on_hover_cursor(egui::CursorIcon::PointingHand);
                 if open.clicked() {
-                    let _ = std::process::Command::new("rundll32")
-                        .args(["url.dll,FileProtocolHandler", &web_home_link(&self.cfg)]).spawn();
+                    crate::platform::open_url(&link);
                 }
                 if self.web_out {
-                    let (out_link, problem) = web_outside_link(&self.cfg);
+                    let (out_link, problem) = crate::web::outside_link(&self.cfg);
                     let (text, color) = if let Some(l) = &out_link {
                         (format!("Outside: {l}  (click to copy)"), GOOD)
                     } else if let Some(p) = &problem {
@@ -834,7 +1115,11 @@ impl App {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(txt("v0.1.0-rust", 11.0, MUTED));
+                let ver = ui.add(egui::Label::new(txt(format!("v{}", env!("CARGO_PKG_VERSION")), 11.0, MUTED)).sense(egui::Sense::click()))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if ver.clicked() {
+                    self.do_update_check(true);
+                }
                 ui.label(txt(chip, 13.0, chip_color));
                 if st.status == "off" && ui.button("Switch on telemetry").clicked() {
                     self.enable_telemetry();
@@ -880,15 +1165,34 @@ impl App {
                 if ti == n_tables && self.data.is_some() {
                     if let Some(data) = &self.data {
                         let raw_rows = &data.raw;
-                        Self::raw_tab(ui, raw_rows, &mut self.searches, &mut self.sorts, &mut self.raw_kind, &mut self.raw_selected);
+                        Self::raw_tab(ui, raw_rows, &mut self.searches, &mut self.sorts, &mut self.raw_kind, &mut self.raw_selected, &mut self.selections, &mut self.anchors);
                     }
                 } else if let Some(data) = &self.data {
                     let refs = table_refs(data);
                     if ti < refs.len() {
                         let tref = &refs[ti];
-                        let (title, headers, rows, extras) = (tref.title, tref.headers, tref.rows, &tref.extras);
+                        let (title, rows, extras) = (tref.title, tref.rows, &tref.extras);
                         let scope = tab_scope(data, title);
-                        Self::table_tab(ui, title, headers, rows, extras, &scope, &mut self.searches, &mut self.sorts);
+                        if title == "aUEC" {
+                            let mut headers2: Vec<String> = tref.headers.iter().map(|s| s.to_string()).collect();
+                            headers2.push("Live Balance".into());
+                            headers2.push("Live Net".into());
+                            let resets = self.current_resets();
+                            let latest = self.live_snapshot().balance;
+                            let mut rows2: Vec<crate::analyse::CellRow> = Vec::new();
+                            for (ri, row) in rows.iter().enumerate() {
+                                let (pstart, pend) = period_bounds(&resets, ri);
+                                let (bal, net) = self.live_for_period(pstart, pend, latest);
+                                let mut r = row.clone();
+                                r.push(bal.map(Cell::Int).unwrap_or(Cell::Empty));
+                                r.push(net.map(Cell::Int).unwrap_or(Cell::Empty));
+                                rows2.push(r);
+                            }
+                            Self::table_tab(ui, title, &headers2, &rows2, extras, &scope, &mut self.searches, &mut self.sorts, &mut self.selections, &mut self.anchors);
+                        } else {
+                            let headers_owned: Vec<String> = tref.headers.iter().map(|s| s.to_string()).collect();
+                            Self::table_tab(ui, title, &headers_owned, rows, extras, &scope, &mut self.searches, &mut self.sorts, &mut self.selections, &mut self.anchors);
+                        }
                     }
                 }
             }
@@ -916,7 +1220,13 @@ impl App {
                 ui.label(txt(line, 13.0, color));
                 ui.add_space(8.0);
                 // Uniform 6-column card grid, like the Python overview.
-                let rows = summary_rows(data);
+                let mut rows = summary_rows(data);
+                if let Some(bal) = st.balance {
+                    if let Some((delta, label)) = self.live_wipe_delta(bal) {
+                        let pos = rows.iter().position(|(n, _)| n.starts_with("Net aUEC")).map(|i| i + 1).unwrap_or(rows.len());
+                        rows.insert(pos, (format!("Net aUEC (live, {label})"), Cell::Int(delta)));
+                    }
+                }
                 let avail_w = ui.available_width();
                 let cols = 6usize;
                 let gap = 4.0f32;
@@ -973,7 +1283,7 @@ impl App {
     }
 
     /// Column widths like the Python Table: sized to the longest sample (first 300 rows).
-    fn column_widths(headers: &[&str], rows: &[crate::analyse::CellRow]) -> Vec<f32> {
+    fn column_widths(headers: &[String], rows: &[crate::analyse::CellRow]) -> Vec<f32> {
         headers.iter().enumerate().map(|(i, h)| {
             let mut widest = h.chars().count();
             for r in rows.iter().take(300) {
@@ -997,14 +1307,18 @@ impl App {
     fn stats_table(
         ui: &mut egui::Ui,
         title: &str,
-        headers: &[&str],
+        headers: &[String],
         rows: &[crate::analyse::CellRow],
         indices: &[usize],
         sorts: &mut HashMap<String, (usize, bool)>,
+        selections: &mut HashMap<String, Vec<usize>>,
+        anchors: &mut HashMap<String, usize>,
     ) -> Option<usize> {
         let widths = Self::column_widths(headers, rows);
         let numeric = Self::numeric_cols(headers.len(), rows);
         let sort_state = sorts.get(title).copied();
+        let sel_set: std::collections::HashSet<usize> = selections.get(title).cloned().unwrap_or_default().into_iter().collect();
+        let mods = ui.input(|i| i.modifiers);
         let mut clicked_col: Option<usize> = None;
         let mut clicked_row: Option<usize> = None;
         let mut builder = TableBuilder::new(ui)
@@ -1046,6 +1360,9 @@ impl App {
                             if resp.clicked() {
                                 clicked_row = Some(pos);
                             }
+                            if sel_set.contains(&pos) {
+                                ui.ctx().layer_painter(egui::LayerId::background()).rect_filled(resp.rect, 2.0, ACCENT_DARK);
+                            }
                             let _ = resp.on_hover_text(cell.fmt());
                         });
                     }
@@ -1058,6 +1375,19 @@ impl App {
             };
             sorts.insert(title.to_string(), (col, rev));
         }
+        if let Some(pos) = clicked_row {
+            let sel = selections.entry(title.to_string()).or_default();
+            if mods.ctrl {
+                if let Some(i) = sel.iter().position(|&x| x == pos) { sel.remove(i); } else { sel.push(pos); }
+            } else if mods.shift {
+                let anchor = anchors.get(title).copied().unwrap_or(pos);
+                let (a, b) = (anchor.min(pos), anchor.max(pos));
+                *sel = (a..=b).collect();
+            } else {
+                *sel = vec![pos];
+                anchors.insert(title.to_string(), pos);
+            }
+        }
         clicked_row
     }
 
@@ -1065,12 +1395,14 @@ impl App {
     fn table_tab(
         ui: &mut egui::Ui,
         title: &str,
-        headers: &[&str],
+        headers: &[String],
         rows: &[crate::analyse::CellRow],
         extras: &[(&'static [&'static str], Vec<crate::analyse::CellRow>)],
         scope: &str,
         searches: &mut HashMap<String, String>,
         sorts: &mut HashMap<String, (usize, bool)>,
+        selections: &mut HashMap<String, Vec<usize>>,
+        anchors: &mut HashMap<String, usize>,
     ) {
         egui::Frame::default().fill(BG).inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
             let mut search = searches.entry(title.to_string()).or_default().clone();
@@ -1085,6 +1417,7 @@ impl App {
                     if rev { bv.cmp(&av) } else { av.cmp(&bv) }
                 });
             }
+            let mut search_has_focus = false;
             ui.horizontal(|ui| {
                 ui.label(sb(title.to_string(), 19.0, TEXT));
                 let total = rows.len();
@@ -1099,22 +1432,24 @@ impl App {
                     ui.label(txt(format!("\u{b7} {scope}"), 13.0, col));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::TextEdit::singleline(&mut search).desired_width(230.0)).changed() {
+                    let resp = ui.add(egui::TextEdit::singleline(&mut search).desired_width(230.0));
+                    if resp.changed() {
                         searches.insert(title.to_string(), search.clone());
                     }
+                    search_has_focus = resp.has_focus();
                     ui.label(txt("Search", 13.0, MUTED));
                 });
             });
             ui.add_space(8.0);
             let avail_h = ui.available_height();
             if extras.is_empty() {
-                Self::stats_table(ui, title, headers, rows, &indices, sorts);
+                Self::stats_table(ui, title, headers, rows, &indices, sorts, selections, anchors);
             } else {
                 let side_w = 392.0f32;
                 ui.horizontal(|ui| {
                     let main_w = (ui.available_width() - side_w - 12.0).max(200.0);
                     ui.allocate_ui_with_layout(Vec2::new(main_w, avail_h), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                        Self::stats_table(ui, title, headers, rows, &indices, sorts);
+                        Self::stats_table(ui, title, headers, rows, &indices, sorts, selections, anchors);
                     });
                     ui.separator();
                     ui.vertical(|ui| {
@@ -1132,6 +1467,20 @@ impl App {
                     });
                 });
             }
+            if !search_has_focus && ui.input(|i| i.key_pressed(egui::Key::C) && i.modifiers.ctrl) {
+                if let Some(sel) = selections.get(title) {
+                    if !sel.is_empty() {
+                        let mut text = headers.join("\t");
+                        for &pos in sel {
+                            if let Some(&orig) = indices.get(pos) {
+                                text.push('\n');
+                                text.push_str(&rows[orig].iter().map(|c| c.fmt()).collect::<Vec<_>>().join("\t"));
+                            }
+                        }
+                        ui.ctx().copy_text(text);
+                    }
+                }
+            }
         });
     }
 
@@ -1143,6 +1492,8 @@ impl App {
         sorts: &mut HashMap<String, (usize, bool)>,
         raw_kind: &mut String,
         raw_selected: &mut Option<usize>,
+        selections: &mut HashMap<String, Vec<usize>>,
+        anchors: &mut HashMap<String, usize>,
     ) {
         egui::Frame::default().fill(BG).inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
             let mut counts: HashMap<String, usize> = HashMap::new();
@@ -1159,6 +1510,7 @@ impl App {
                 .filter(|(_, r)| raw_kind == "All events" || matches!(r.get(1), Some(Cell::Text(k)) if *k == *raw_kind))
                 .filter(|(_, r)| q.is_empty() || r.iter().any(|c| c.fmt().to_lowercase().contains(&q)))
                 .map(|(i, _)| i).collect();
+            let mut search_has_focus = false;
             ui.horizontal(|ui| {
                 ui.label(sb("Raw Data", 19.0, TEXT));
                 let count_text = if indices.len() == all_rows.len() {
@@ -1168,9 +1520,11 @@ impl App {
                 };
                 ui.label(txt(count_text, 13.0, MUTED));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::TextEdit::singleline(&mut search).desired_width(200.0)).changed() {
+                    let resp = ui.add(egui::TextEdit::singleline(&mut search).desired_width(200.0));
+                    if resp.changed() {
                         searches.insert("Raw Data".into(), search.clone());
                     }
+                    search_has_focus = resp.has_focus();
                     ui.label(txt("Search", 13.0, MUTED));
                     ui.add_space(8.0);
                     let mut kind = raw_kind.clone();
@@ -1194,14 +1548,28 @@ impl App {
                 });
             });
             ui.add_space(8.0);
-            let headers: [&str; 4] = ["Time", "Event", "Log Line", "Log File"];
+            let headers: Vec<String> = ["Time", "Event", "Log Line", "Log File"].iter().map(|s| s.to_string()).collect();
             let table_h = (ui.available_height() - 110.0).max(150.0);
             let clicked = ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), table_h), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                Self::stats_table(ui, "Raw Data", &headers, all_rows, &indices, sorts)
+                Self::stats_table(ui, "Raw Data", &headers, all_rows, &indices, sorts, selections, anchors)
             }).inner;
             if let Some(pos) = clicked {
                 if let Some(&orig) = indices.get(pos) {
                     *raw_selected = Some(orig);
+                }
+            }
+            if !search_has_focus && ui.input(|i| i.key_pressed(egui::Key::C) && i.modifiers.ctrl) {
+                if let Some(sel) = selections.get("Raw Data") {
+                    if !sel.is_empty() {
+                        let mut text = headers.join("\t");
+                        for &pos in sel {
+                            if let Some(&orig) = indices.get(pos) {
+                                text.push('\n');
+                                text.push_str(&all_rows[orig].iter().map(|c| c.fmt()).collect::<Vec<_>>().join("\t"));
+                            }
+                        }
+                        ui.ctx().copy_text(text);
+                    }
                 }
             }
             ui.add_space(8.0);
@@ -1270,6 +1638,12 @@ impl App {
                                 if delta != 0 {
                                     let col = if delta > 0 { GOOD } else { BAD };
                                     ui.label(txt(format!("{} since SC Stats was opened", fmt_delta(delta)), 14.0, col));
+                                }
+                            }
+                            if let Some((wd, label)) = self.live_wipe_delta(b) {
+                                if wd != 0 {
+                                    let col = if wd > 0 { GOOD } else { BAD };
+                                    ui.label(txt(format!("{} {}", fmt_delta(wd), label), 14.0, col));
                                 }
                             }
                         }
@@ -1399,8 +1773,12 @@ fn live_overview_line(app: &App, st: &LiveState) -> (String, Color32) {
             Some(b) => {
                 let delta = app.live_baseline.map(|base| b - base).unwrap_or(0);
                 let col = if delta > 0 { GOOD } else if delta < 0 { BAD } else { TEXT };
-                let dtext = if delta != 0 { format!(" ({} since SC Stats was opened)", fmt_delta(delta)) } else { String::new() };
-                (format!("Live aUEC balance: {}{dtext}", fmt_int(b)), col)
+                let dtext = if delta != 0 { format!(" ({})", fmt_delta(delta)) } else { String::new() };
+                let wipe_text = match app.live_wipe_delta(b) {
+                    Some((wd, label)) if wd != 0 => format!(" ({} {})", fmt_delta(wd), label),
+                    _ => String::new(),
+                };
+                (format!("Live aUEC balance: {}{dtext}{wipe_text}", fmt_int(b)), col)
             }
             None => ("Live aUEC balance: connected…".into(), MUTED),
         },
@@ -1685,18 +2063,22 @@ fn panel_game(ui: &mut egui::Ui, st: &LiveState) {
 
 pub fn run() -> i32 {
     if !crate::platform::claim_single_instance("Local\\SCStatsRustWindow") {
-        crate::platform::focus_window("SC Stats (Rust)");
+        crate::platform::focus_window("SC Stats");
         return 0;
     }
+    // Open in the background while Star Citizen is running so the window never
+    // steals focus from the game; a normal desktop launch still focuses as usual.
+    let game_open = crate::platform::find_game_pid().is_some();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("SC Stats (Rust)")
+            .with_title("SC Stats")
             .with_inner_size([1200.0, 780.0])
-            .with_min_inner_size([760.0, 520.0]),
+            .with_min_inner_size([760.0, 520.0])
+            .with_active(!game_open),
         ..Default::default()
     };
     match eframe::run_native(
-        "SC Stats (Rust)",
+        "SC Stats",
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     ) {

@@ -2500,7 +2500,7 @@ dependencies = [
 
 [[package]]
 name = "sc_stats_rust"
-version = "0.1.0"
+version = "1.0.9"
 dependencies = [
  "chrono",
  "eframe",
@@ -2512,6 +2512,7 @@ dependencies = [
  "rust_xlsxwriter",
  "serde",
  "serde_json",
+ "sha2",
  "windows",
 ]
 

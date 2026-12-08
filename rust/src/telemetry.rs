@@ -128,16 +128,16 @@ pub fn enable_telemetry(folder: &std::path::Path) -> (Vec<std::path::PathBuf>, V
 // ------------------------------------------------------- protobuf walk --
 
 #[derive(Debug, Clone)]
-pub enum FVal {
+pub enum FVal<'a> {
     Varint(u64),
     Fixed32(u32),
     Fixed64(u64),
-    Len(Vec<u8>),
+    Len(&'a [u8]),
 }
 
-pub type FMap = BTreeMap<u32, Vec<FVal>>;
+pub type FMap<'a> = BTreeMap<u32, Vec<FVal<'a>>>;
 
-pub fn decode_fields(buf: &[u8]) -> Option<FMap> {
+pub fn decode_fields(buf: &[u8]) -> Option<FMap<'_>> {
     fn varint(buf: &[u8], mut i: usize) -> Option<(u64, usize)> {
         let mut result: u64 = 0;
         let mut shift = 0;
@@ -152,7 +152,7 @@ pub fn decode_fields(buf: &[u8]) -> Option<FMap> {
         }
         None
     }
-    let mut map: FMap = BTreeMap::new();
+    let mut map: FMap<'_> = BTreeMap::new();
     let mut i = 0usize;
     while i < buf.len() {
         let (key, ni) = varint(buf, i)?;
@@ -179,7 +179,7 @@ pub fn decode_fields(buf: &[u8]) -> Option<FMap> {
                 i = ni;
                 let len = len as usize;
                 if i + len > buf.len() { return None; }
-                let v = FVal::Len(buf[i..i + len].to_vec());
+                let v = FVal::Len(&buf[i..i + len]);
                 i += len;
                 v
             }
@@ -197,54 +197,54 @@ pub fn decode_fields(buf: &[u8]) -> Option<FMap> {
     Some(map)
 }
 
-pub fn last<'a>(m: &'a FMap, no: u32) -> Option<&'a FVal> {
+pub fn last<'m, 'a>(m: &'m FMap<'a>, no: u32) -> Option<&'m FVal<'a>> {
     m.get(&no).and_then(|v| v.last())
 }
-pub fn sub(m: &FMap, no: u32) -> Option<FMap> {
+pub fn sub<'a>(m: &FMap<'a>, no: u32) -> Option<FMap<'a>> {
     match last(m, no) {
         Some(FVal::Len(b)) => decode_fields(b),
         _ => None,
     }
 }
-pub fn subs(m: &FMap, no: u32) -> Vec<FMap> {
+pub fn subs<'a>(m: &FMap<'a>, no: u32) -> Vec<FMap<'a>> {
     match m.get(&no) {
         Some(vals) => vals.iter().filter_map(|v| if let FVal::Len(b) = v { decode_fields(b) } else { None }).collect(),
         None => Vec::new(),
     }
 }
-pub fn varint(m: &FMap, no: u32) -> Option<u64> {
+pub fn varint(m: &FMap<'_>, no: u32) -> Option<u64> {
     match last(m, no) {
         Some(FVal::Varint(v)) => Some(*v),
         _ => None,
     }
 }
-pub fn i64v(m: &FMap, no: u32) -> Option<i64> {
+pub fn i64v(m: &FMap<'_>, no: u32) -> Option<i64> {
     varint(m, no).map(|v| v as i64)
 }
-pub fn boolv(m: &FMap, no: u32) -> Option<bool> {
+pub fn boolv(m: &FMap<'_>, no: u32) -> Option<bool> {
     varint(m, no).map(|v| v != 0)
 }
-pub fn strv(m: &FMap, no: u32) -> Option<String> {
+pub fn strv(m: &FMap<'_>, no: u32) -> Option<String> {
     match last(m, no) {
         Some(FVal::Len(b)) => Some(String::from_utf8_lossy(b).to_string()),
         _ => None,
     }
 }
-pub fn f32v(m: &FMap, no: u32) -> Option<f32> {
+pub fn f32v(m: &FMap<'_>, no: u32) -> Option<f32> {
     match last(m, no) {
         Some(FVal::Fixed32(b)) => Some(f32::from_bits(*b)),
         Some(FVal::Fixed64(b)) => Some(f32::from_bits((*b & 0xFFFF_FFFF) as u32)),
         _ => None,
     }
 }
-pub fn f64v(m: &FMap, no: u32) -> Option<f64> {
+pub fn f64v(m: &FMap<'_>, no: u32) -> Option<f64> {
     match last(m, no) {
         Some(FVal::Fixed64(b)) => Some(f64::from_bits(*b)),
         Some(FVal::Fixed32(b)) => Some(f32::from_bits(*b) as f64),
         _ => None,
     }
 }
-pub fn packed_f32(m: &FMap, no: u32) -> Vec<f32> {
+pub fn packed_f32(m: &FMap<'_>, no: u32) -> Vec<f32> {
     let mut out = Vec::new();
     if let Some(vals) = m.get(&no) {
         for v in vals {
@@ -262,7 +262,7 @@ pub fn packed_f32(m: &FMap, no: u32) -> Vec<f32> {
     out
 }
 
-pub fn gauge(m: &FMap, no: u32) -> Option<(f32, f32)> {
+pub fn gauge(m: &FMap<'_>, no: u32) -> Option<(f32, f32)> {
     let g = sub(m, no)?;
     Some((f32v(&g, 1)?, f32v(&g, 2)?))
 }
@@ -498,8 +498,8 @@ fn sane(f: Option<f32>) -> Option<f32> {
     f.filter(|v| v.is_finite() && v.abs() < 1e30)
 }
 
-fn apply_message(st: &mut LiveState, m: &FMap) {
-    st.frames += 1;
+fn apply_message(st: &mut LiveState, m: &FMap<'_>) {
+    // (frames counting is done by the caller - see stream_inner's fast path)
     if let Some(h) = sub(m, 1) {
         if let Some(v) = varint(&h, 1) {
             st.header_seq = Some(v);
@@ -808,8 +808,17 @@ impl LiveClient {
         F: Fn() -> String + Send + 'static,
         W: Fn() + Send + Sync + 'static,
     {
+        Self::start_with_wake_in(Arc::new(Mutex::new(LiveState::default())), folder_supplier, wake)
+    }
+
+    /// Like start_with_wake, but using a caller-provided shared state (so the wake
+    /// callback can read the current live state before deciding to repaint).
+    pub fn start_with_wake_in<F, W>(state: SharedState, folder_supplier: F, wake: W) -> (SharedState, Self)
+    where
+        F: Fn() -> String + Send + 'static,
+        W: Fn() + Send + Sync + 'static,
+    {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
-        let state: SharedState = Arc::new(Mutex::new(LiveState::default()));
         let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let sock: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(None));
         let (st, sf, sk) = (state.clone(), stop_flag.clone(), sock.clone());
@@ -864,13 +873,13 @@ fn run_loop(
         let folder_str = folder_supplier();
         let folder = std::path::Path::new(&folder_str);
         if folder_str.trim().is_empty() || !folder.is_dir() {
-            set_status(&state, "nofolder", None); wake();
+            if set_status(&state, "nofolder", None) { wake(); }
             sleep_or_stop(3, &stop_flag);
             continue;
         }
         let (text, missing) = read_user_cfg(folder);
         if !missing.is_empty() {
-            set_status(&state, "off", None); wake();
+            if set_status(&state, "off", None) { wake(); }
             sleep_or_stop(3, &stop_flag);
             continue;
         }
@@ -887,26 +896,33 @@ fn run_loop(
                 _ => continue,
             }
         }
-        {
+        let changed = {
             let mut st = state.lock().unwrap();
-            if st.status != "off" && st.status != "nofolder" {
+            if st.status != "waiting" && st.status != "off" && st.status != "nofolder" {
                 st.status = "waiting".into();
                 st.addr = None;
+                true
+            } else {
+                false
             }
-        }
-        wake();
+        };
+        if changed { wake(); }
         sleep_or_stop(if established_any { 1 } else { 3 }, &stop_flag);
     }
 }
 
-fn set_status(state: &SharedState, status: &str, addr: Option<String>) {
+fn set_status(state: &SharedState, status: &str, addr: Option<String>) -> bool {
     let mut st = state.lock().unwrap();
+    let changed = st.status != status
+        || (addr.is_some() && st.addr != addr)
+        || (addr.is_none() && matches!(status, "waiting" | "off" | "nofolder") && st.addr.is_some());
     st.status = status.into();
     if addr.is_some() {
         st.addr = addr;
     } else if status == "waiting" || status == "off" || status == "nofolder" {
         st.addr = None;
     }
+    changed
 }
 
 fn recv_exact(stream: &mut TcpStream, n: usize, tick: bool) -> std::io::Result<Option<Vec<u8>>> {
@@ -972,12 +988,13 @@ fn stream_inner(
     hello.extend(frame(0x8, 0, 0, &window));
     hello.extend(frame(0x8, 0, 1, &window));
     stream.write_all(&hello)?;
-    set_status(state, "connected", Some(addr.to_string()));
-    wake();
+    if set_status(state, "connected", Some(addr.to_string())) { wake(); }
 
     let mut established = false;
     let mut buf: Vec<u8> = Vec::new();
     let mut last_frame = Instant::now();
+    let mut last_wake = Instant::now() - Duration::from_millis(300);
+    let mut last_apply = Instant::now() - Duration::from_millis(300);
     while !stopped(stop_flag) {
         let head = match recv_exact(stream, 9, true)? {
             Some(h) => h,
@@ -1018,12 +1035,35 @@ fn stream_inner(
                     }
                     let msg: Vec<u8> = buf.drain(..5 + mlen).collect();
                     if let Some(fields) = decode_fields(&msg[5..]) {
+                        // Fast path for every message: the balance is two levels down
+                        // and cheap to reach. Full apply (all submessage decoding) is
+                        // throttled to 4Hz - intermediate states are superseded by the
+                        // next message anyway. Event messages are always applied so
+                        // no spawn/despawn event is lost.
+                        let balance = sub(&fields, 6)
+                            .and_then(|a| sub(&a, 2))
+                            .and_then(|s| i64v(&s, 4));
+                        let has_events = fields.contains_key(&5);
                         {
                             let mut st = state.lock().unwrap();
-                            apply_message(&mut st, &fields);
+                            st.frames += 1;
+                            if let Some(b) = balance {
+                                st.balance = Some(b);
+                            }
                             st.status = "live".into();
                         }
-                        wake();
+                        if has_events || last_apply.elapsed() >= Duration::from_millis(250) {
+                            {
+                                let mut st = state.lock().unwrap();
+                                apply_message(&mut st, &fields);
+                                st.status = "live".into();
+                            }
+                            last_apply = Instant::now();
+                        }
+                        if last_wake.elapsed() >= Duration::from_millis(250) {
+                            wake();
+                            last_wake = Instant::now();
+                        }
                     }
                 }
             }

@@ -1,9 +1,10 @@
 # SC Stats (Rust)
 
-A separate native build of SC Stats — use either this or the Python `SCStats.exe`.
-Both apps read the same `sc_stats_config.json` and the same append-only
-`sc_stats_data.scstats` data file, so they can live in the same folder and pick up
-where the other left off.
+The combined native build of SC Stats — one `SCStats.exe` with the best of both
+implementations: the Python app's full feature set (below) on a native Rust core
+that parses logs in parallel and idles at near-zero CPU. It reads the same
+`sc_stats_config.json` and append-only `sc_stats_data.scstats` data file as the
+Python app, so settings and history carry over.
 
 ## Why
 
@@ -23,17 +24,23 @@ which is why both builds exist side by side.
   If telemetry is off in `USER.cfg`, a **Switch on telemetry** button adds the lines
   (backing the file up first) — restart the game afterwards.
 - Tray watcher (`--watch`): updates the data file (and spreadsheet) when Star
-  Citizen closes, at idle priority on a coalesced 15-second timer.
+  Citizen closes, at idle priority on a coalesced 15-second timer, with the same
+  "SC Stats updated" popup as the Python app.
+- Web view: serve your stats page to your phone/LAN (off by default, token link),
+  with optional UPnP port forwarding for outside access — served by the watcher
+  while the window is closed.
+- Self-update: checks GitHub at most once a day (click the version label to check
+  now), downloads, verifies (size + SHA-256), swaps in and restarts.
 - Excel export in the same layout as the Python app.
 - Zoom control (50–300%), per-monitor DPI scaling, and the window opens centred
   on whichever screen the mouse is on (like the Python app), rescaling when dragged
   to a screen with different scaling.
 
-## Not yet (Python app still leads here)
+## Remaining cosmetic differences
 
-- Web view (serve your stats to your phone) — Python only for now.
-- Self-update from GitHub releases — Python only for now.
 - The Raw Data view is a tab here instead of a separate window.
+- The title-bar icon is egui's default rather than the app icon.
+- The footer's web link doesn't turn green when the watcher confirms serving.
 
 ## Building
 
